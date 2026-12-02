@@ -1,0 +1,216 @@
+//! 账号认证 HTTP 处理函数：注册（open/closed/invite）、登录（含防爆破）、注销与当前用户信息。
+//!
+//! @author kongweiguang
+
+use axum::{Json, extract::State, http::StatusCode};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tokio::task;
+use zeroize::Zeroizing;
+
+use crate::{
+    config::RegistrationMode,
+    domain::{Username, validate_password},
+    error::ServerError,
+    http::{AppState, AuthenticatedSession, ClientIp},
+    security::{constant_time_eq, hash_password, issue_bearer_token, verify_password},
+};
+
+/// 账号注册请求载荷。
+#[derive(Debug, Deserialize)]
+pub struct RegisterRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+}
+
+/// 账号登录请求载荷。
+#[derive(Debug, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+/// 登录与注册响应中的精简用户视图。
+#[derive(Debug, Serialize)]
+pub struct AuthUserView {
+    pub id: String,
+    pub username: String,
+}
+
+/// 登录与注册成功响应载荷。
+#[derive(Debug, Serialize)]
+pub struct AuthResponse {
+    pub token: String,
+    pub expires_at: String,
+    pub user: AuthUserView,
+}
+
+/// `GET /api/v1/auth/me` 响应载荷。
+#[derive(Debug, Serialize)]
+pub struct MeResponse {
+    pub id: String,
+    pub username: String,
+    pub device_count: u64,
+}
+
+/// 通用成功确认载荷。
+#[derive(Debug, Serialize)]
+pub struct StatusOkResponse {
+    pub status: &'static str,
+}
+
+/// `POST /api/v1/auth/register`：校验注册模式与邀请码，Argon2id 哈希密码并自动签发会话 Token。
+pub async fn register(
+    State(state): State<AppState>,
+    Json(payload): Json<RegisterRequest>,
+) -> Result<(StatusCode, Json<AuthResponse>), ServerError> {
+    match state.config.registration_mode {
+        RegistrationMode::Open => {}
+        RegistrationMode::Closed => {
+            return Err(ServerError::Forbidden(
+                "当前服务器已关闭新账号注册".to_owned(),
+            ));
+        }
+        RegistrationMode::Invite => {
+            let expected = state.config.invite_code.as_deref().unwrap_or_default();
+            let provided = payload.invite_code.as_deref().map(str::trim).unwrap_or("");
+            if expected.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                return Err(ServerError::Forbidden("邀请码无效或缺失".to_owned()));
+            }
+        }
+    }
+
+    let username = Username::parse(&payload.username)?;
+    validate_password(&payload.password)?;
+
+    let password_plain = Zeroizing::new(payload.password);
+    let params = state.password_params;
+    let phc_hash = task::spawn_blocking(move || hash_password(password_plain.as_str(), params))
+        .await
+        .map_err(|err| ServerError::Internal(format!("密码哈希后台任务异常：{err}")))??;
+
+    let now = Utc::now();
+    let user = state
+        .store
+        .create_user(username.as_str().to_owned(), phc_hash.to_string(), now)
+        .await?;
+
+    let (token, token_hash) = issue_bearer_token()?;
+    let session = state
+        .store
+        .create_session(user.id.clone(), token_hash, now, state.config.session_ttl)
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(AuthResponse {
+            token: token.to_string(),
+            expires_at: session.expires_at.to_rfc3339(),
+            user: AuthUserView {
+                id: user.id,
+                username: user.username,
+            },
+        }),
+    ))
+}
+
+/// `POST /api/v1/auth/login`：执行 `(username, client_ip)` 防爆破限流、Argon2id 核验并签发 Bearer Token。
+pub async fn login(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Json(payload): Json<LoginRequest>,
+) -> Result<Json<AuthResponse>, ServerError> {
+    let now = Utc::now();
+    let username = Username::parse(&payload.username).map_err(|_| {
+        state
+            .rate_limiter
+            .record_failure(payload.username.trim(), &client_ip, now);
+        ServerError::Unauthorized("用户名或密码错误".to_owned())
+    })?;
+
+    state
+        .rate_limiter
+        .check_allowed(username.as_str(), &client_ip, now)?;
+
+    let user_opt = state
+        .store
+        .find_user_by_username(username.as_str().to_owned())
+        .await?;
+    let Some(user) = user_opt else {
+        state
+            .rate_limiter
+            .record_failure(username.as_str(), &client_ip, now);
+        return Err(ServerError::Unauthorized("用户名或密码错误".to_owned()));
+    };
+
+    if user.disabled {
+        state
+            .rate_limiter
+            .record_failure(username.as_str(), &client_ip, now);
+        return Err(ServerError::Unauthorized("账号已被禁用".to_owned()));
+    }
+
+    let candidate_password = Zeroizing::new(payload.password);
+    let stored_hash = user.password_hash.clone();
+    let verified =
+        task::spawn_blocking(move || verify_password(candidate_password.as_str(), &stored_hash))
+            .await
+            .map_err(|err| ServerError::Internal(format!("密码校验后台任务异常：{err}")))??;
+
+    if !verified {
+        state
+            .rate_limiter
+            .record_failure(username.as_str(), &client_ip, now);
+        return Err(ServerError::Unauthorized("用户名或密码错误".to_owned()));
+    }
+
+    state
+        .rate_limiter
+        .record_success(username.as_str(), &client_ip);
+    let (token, token_hash) = issue_bearer_token()?;
+    let session = state
+        .store
+        .create_session(user.id.clone(), token_hash, now, state.config.session_ttl)
+        .await?;
+
+    Ok(Json(AuthResponse {
+        token: token.to_string(),
+        expires_at: session.expires_at.to_rfc3339(),
+        user: AuthUserView {
+            id: user.id,
+            username: user.username,
+        },
+    }))
+}
+
+/// `POST /api/v1/auth/logout`：吊销当前请求携带的会话 Token。
+pub async fn logout(
+    State(state): State<AppState>,
+    auth: AuthenticatedSession,
+) -> Result<Json<StatusOkResponse>, ServerError> {
+    let _ = state
+        .store
+        .revoke_session(auth.session.token_hash, Utc::now())
+        .await?;
+    Ok(Json(StatusOkResponse { status: "ok" }))
+}
+
+/// `GET /api/v1/auth/me`：返回当前登录账号信息及名下已绑定设备数量。
+pub async fn me(
+    State(state): State<AppState>,
+    auth: AuthenticatedSession,
+) -> Result<Json<MeResponse>, ServerError> {
+    let Some((user, device_count)) = state.store.get_user_with_device_count(auth.user.id).await?
+    else {
+        return Err(ServerError::Unauthorized(
+            "当前会话所属用户不存在".to_owned(),
+        ));
+    };
+    Ok(Json(MeResponse {
+        id: user.id,
+        username: user.username,
+        device_count,
+    }))
+}

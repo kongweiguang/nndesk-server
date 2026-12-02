@@ -1,0 +1,282 @@
+//! 服务端启动配置：统一合并 CLI 参数、环境变量与可选 TOML 配置文件并执行启动前强校验。
+//!
+//! 优先级从高到低：命令行参数 > 环境变量（`NNDESK_SERVER_*`）> TOML 配置文件 > 安全默认值。
+//!
+//! @author kongweiguang
+
+use std::{fs, net::SocketAddr, path::PathBuf, time::Duration};
+
+use clap::{Parser, ValueEnum};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::error::ServerError;
+
+/// 默认 HTTP API 监听地址。
+pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:21116";
+/// 默认内置 Iroh Relay 监听地址。
+pub const DEFAULT_RELAY_BIND: &str = "0.0.0.0:3340";
+/// 默认数据目录（存放 SQLite 数据库文件）。
+pub const DEFAULT_DATA_DIR: &str = "./data";
+/// 默认设备在线心跳有效期（秒）。
+pub const DEFAULT_HEARTBEAT_TTL_SECS: u64 = 90;
+/// 默认会话 Bearer Token 有效期（30 天）。
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
+/// 最大允许加载的 TOML 配置文件字节数（1 MiB），防止恶意大文件消耗内存。
+const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+
+/// 账号注册准入模式。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistrationMode {
+    /// 开放自由注册。
+    #[default]
+    Open,
+    /// 关闭注册（仅允许已有账号登录）。
+    Closed,
+    /// 邀请码注册（必须提供与服务端匹配的 `invite_code`）。
+    Invite,
+}
+
+impl RegistrationMode {
+    /// 返回面向 API 与健康检查的规范化小写字符串。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Invite => "invite",
+        }
+    }
+}
+
+/// 命令行与环境变量参数定义（`clap`）。
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "nndesk-server",
+    version,
+    about = "NNDesk 自托管账号、设备目录与内置 Iroh Relay 中继服务"
+)]
+pub struct CliArgs {
+    /// 可选 TOML 配置文件路径。
+    #[arg(long, env = "NNDESK_SERVER_CONFIG")]
+    pub config: Option<PathBuf>,
+
+    /// HTTP JSON API 监听地址（默认 0.0.0.0:21116）。
+    #[arg(long, env = "NNDESK_SERVER_BIND")]
+    pub bind: Option<SocketAddr>,
+
+    /// 数据目录路径，存放 SQLite 数据库（默认 ./data）。
+    #[arg(long, env = "NNDESK_SERVER_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// 内置 Iroh Relay 监听地址（默认 0.0.0.0:3340）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_BIND")]
+    pub relay_bind: Option<SocketAddr>,
+
+    /// 对外通告的中继地址（如 https://relay.example.com）；未填时按内置中继地址自动推导。
+    #[arg(long, env = "NNDESK_SERVER_PUBLIC_RELAY_URL")]
+    pub public_relay_url: Option<String>,
+
+    /// 禁用内置 Iroh Relay（仅使用外部独立中继并通过 `--public-relay-url` 通告）。
+    #[arg(
+        long,
+        env = "NNDESK_SERVER_DISABLE_EMBEDDED_RELAY",
+        default_value_t = false
+    )]
+    pub disable_embedded_relay: bool,
+
+    /// 账号注册模式：open / closed / invite。
+    #[arg(long, env = "NNDESK_SERVER_REGISTRATION_MODE", value_enum)]
+    pub registration_mode: Option<RegistrationMode>,
+
+    /// 邀请注册模式（`invite`）下校验的邀请码。
+    #[arg(long, env = "NNDESK_SERVER_INVITE_CODE")]
+    pub invite_code: Option<String>,
+
+    /// 设备在线判定心跳超时（秒，默认 90）。
+    #[arg(long, env = "NNDESK_SERVER_HEARTBEAT_TTL_SECS")]
+    pub heartbeat_ttl_secs: Option<u64>,
+
+    /// 登录会话 Token 有效期（秒，默认 2592000 即 30 天）。
+    #[arg(long, env = "NNDESK_SERVER_SESSION_TTL_SECS")]
+    pub session_ttl_secs: Option<u64>,
+}
+
+/// 可选 TOML 配置文件结构，全部字段均为可选以便按需覆盖。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    pub bind: Option<SocketAddr>,
+    pub data_dir: Option<PathBuf>,
+    pub relay_bind: Option<SocketAddr>,
+    pub public_relay_url: Option<String>,
+    pub disable_embedded_relay: Option<bool>,
+    pub registration_mode: Option<RegistrationMode>,
+    pub invite_code: Option<String>,
+    pub heartbeat_ttl_secs: Option<u64>,
+    pub session_ttl_secs: Option<u64>,
+}
+
+/// 经合并与校验后的最终服务端不可变运行配置。
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub bind: SocketAddr,
+    pub data_dir: PathBuf,
+    pub relay_bind: SocketAddr,
+    pub public_relay_url: Option<String>,
+    pub disable_embedded_relay: bool,
+    pub registration_mode: RegistrationMode,
+    pub invite_code: Option<String>,
+    pub heartbeat_ttl: Duration,
+    pub session_ttl: Duration,
+}
+
+impl Default for ServerConfig {
+    /// 返回默认开发/快速启动配置（开放注册、内置中继、90s 心跳超时）。
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([0, 0, 0, 0], 21116)),
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+            relay_bind: SocketAddr::from(([0, 0, 0, 0], 3340)),
+            public_relay_url: None,
+            disable_embedded_relay: false,
+            registration_mode: RegistrationMode::Open,
+            invite_code: None,
+            heartbeat_ttl: Duration::from_secs(DEFAULT_HEARTBEAT_TTL_SECS),
+            session_ttl: Duration::from_secs(DEFAULT_SESSION_TTL_SECS),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// 合并 CLI 参数、环境变量与可选 TOML 文件并执行全量合法性校验。
+    pub fn from_cli(cli: CliArgs) -> Result<Self, ServerError> {
+        let file_cfg = match cli.config {
+            Some(ref path) => load_file_config(path)?,
+            None => FileConfig::default(),
+        };
+
+        let defaults = Self::default();
+        let bind = cli.bind.or(file_cfg.bind).unwrap_or(defaults.bind);
+        let data_dir = cli
+            .data_dir
+            .or(file_cfg.data_dir)
+            .unwrap_or(defaults.data_dir);
+        let relay_bind = cli
+            .relay_bind
+            .or(file_cfg.relay_bind)
+            .unwrap_or(defaults.relay_bind);
+        let public_relay_url = cli
+            .public_relay_url
+            .or(file_cfg.public_relay_url)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(|value| validate_relay_url_str(&value))
+            .transpose()?;
+        let disable_embedded_relay =
+            cli.disable_embedded_relay || file_cfg.disable_embedded_relay.unwrap_or(false);
+        let registration_mode = cli
+            .registration_mode
+            .or(file_cfg.registration_mode)
+            .unwrap_or(defaults.registration_mode);
+        let invite_code = cli
+            .invite_code
+            .or(file_cfg.invite_code)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let heartbeat_ttl_secs = cli
+            .heartbeat_ttl_secs
+            .or(file_cfg.heartbeat_ttl_secs)
+            .unwrap_or(DEFAULT_HEARTBEAT_TTL_SECS);
+        let session_ttl_secs = cli
+            .session_ttl_secs
+            .or(file_cfg.session_ttl_secs)
+            .unwrap_or(DEFAULT_SESSION_TTL_SECS);
+
+        let config = Self {
+            bind,
+            data_dir,
+            relay_bind,
+            public_relay_url,
+            disable_embedded_relay,
+            registration_mode,
+            invite_code,
+            heartbeat_ttl: Duration::from_secs(heartbeat_ttl_secs),
+            session_ttl: Duration::from_secs(session_ttl_secs),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 校验配置不变量：包括 `public_relay_url` 格式、`invite` 模式下邀请码非空及 TTL 上下限。
+    pub fn validate(&self) -> Result<(), ServerError> {
+        if let Some(raw_url) = &self.public_relay_url {
+            validate_relay_url_str(raw_url)?;
+        }
+        if self.registration_mode == RegistrationMode::Invite
+            && self
+                .invite_code
+                .as_deref()
+                .is_none_or(|code| code.trim().is_empty())
+        {
+            return Err(ServerError::Config(
+                "注册模式为 invite 时必须配置非空 --invite-code".to_owned(),
+            ));
+        }
+        let hb_secs = self.heartbeat_ttl.as_secs();
+        if !(1..=86_400).contains(&hb_secs) {
+            return Err(ServerError::Config(
+                "heartbeat_ttl_secs 必须在 1 到 86400 秒之间".to_owned(),
+            ));
+        }
+        let session_secs = self.session_ttl.as_secs();
+        if !(60..=365 * 24 * 3600).contains(&session_secs) {
+            return Err(ServerError::Config(
+                "session_ttl_secs 必须在 60 秒到 365 天之间".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 返回 SQLite 数据库文件路径（`<data_dir>/nndesk-server.db`）。
+    pub fn database_path(&self) -> PathBuf {
+        self.data_dir.join("nndesk-server.db")
+    }
+}
+
+/// 读取并解析 TOML 配置文件，限制最大字节数防止异常大文件撑爆内存。
+fn load_file_config(path: &PathBuf) -> Result<FileConfig, ServerError> {
+    let metadata = fs::metadata(path).map_err(|err| {
+        ServerError::Config(format!("无法读取配置文件 `{}`：{err}", path.display()))
+    })?;
+    if metadata.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ServerError::Config(format!(
+            "配置文件 `{}` 超过 1 MiB 大小上限",
+            path.display()
+        )));
+    }
+    let content = fs::read_to_string(path).map_err(|err| {
+        ServerError::Config(format!("无法读取配置文件 `{}`：{err}", path.display()))
+    })?;
+    toml::from_str(&content).map_err(|err| {
+        ServerError::Config(format!("解析配置文件 `{}` 失败：{err}", path.display()))
+    })
+}
+
+/// 校验中继 URL 必须为合法的 `http://` 或 `https://` 地址且包含有效主机名。
+pub fn validate_relay_url_str(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| ServerError::Config(format!("非法中继地址 `{trimmed}`：{err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ServerError::Config(format!(
+            "中继地址必须使用 http:// 或 https:// 协议：`{trimmed}`"
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(ServerError::Config(format!(
+            "中继地址缺少主机名：`{trimmed}`"
+        )));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}

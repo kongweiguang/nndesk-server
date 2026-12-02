@@ -1,0 +1,270 @@
+//! 设备目录与在线心跳 HTTP 处理函数：严格按登录账号 `user_id` 隔离，跨账号修改/删除一律返回 `404`。
+//!
+//! @author kongweiguang
+
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{
+    domain::{
+        DeviceOs, DeviceRecord, EndpointIdStr, normalize_device_name, normalize_direct_addrs,
+        normalize_mac_address, normalize_optional_relay_url, normalize_wol_broadcast,
+    },
+    error::ServerError,
+    http::{AppState, AuthenticatedSession, auth::StatusOkResponse},
+    storage::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
+};
+
+/// 绑定或更新本机设备的请求载荷。
+#[derive(Debug, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub endpoint_id: String,
+    pub name: String,
+    pub os: DeviceOs,
+    #[serde(default)]
+    pub favorite: Option<bool>,
+    #[serde(default)]
+    pub wol_mac: Option<String>,
+    #[serde(default)]
+    pub wol_broadcast: Option<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+}
+
+/// 设备在线心跳与地址刷新请求载荷。
+#[derive(Debug, Deserialize)]
+pub struct HeartbeatRequest {
+    pub endpoint_id: String,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub direct_addrs: Option<Vec<String>>,
+}
+
+/// 区分 PATCH 请求中“未提供字段”与“显式提供 `null` 清除字段”的三态反序列化辅助。
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+/// `PATCH /api/v1/devices/{endpoint_id}` 局部修改请求载荷。
+#[derive(Debug, Deserialize)]
+pub struct PatchDeviceRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub favorite: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub wol_mac: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub wol_broadcast: Option<Option<String>>,
+}
+
+/// 面向客户端的设备 JSON 视图，动态携带基于 `heartbeat_ttl` 计算的 `online` 字段。
+#[derive(Debug, Serialize)]
+pub struct DeviceView {
+    pub endpoint_id: String,
+    pub name: String,
+    pub os: DeviceOs,
+    pub favorite: bool,
+    pub wol_mac: Option<String>,
+    pub wol_broadcast: Option<String>,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+    pub last_seen_at: String,
+    pub online: bool,
+}
+
+/// `GET /api/v1/devices` 响应载荷。
+#[derive(Debug, Serialize)]
+pub struct DeviceListResponse {
+    pub devices: Vec<DeviceView>,
+}
+
+/// 将领域层 `DeviceRecord` 投影为对外 JSON 视图并实时判定在线状态。
+fn to_device_view(
+    record: DeviceRecord,
+    now: DateTime<Utc>,
+    heartbeat_ttl: std::time::Duration,
+) -> DeviceView {
+    let online = record.is_online(now, heartbeat_ttl);
+    DeviceView {
+        endpoint_id: record.endpoint_id,
+        name: record.name,
+        os: record.os,
+        favorite: record.favorite,
+        wol_mac: record.wol_mac,
+        wol_broadcast: record.wol_broadcast,
+        relay_url: record.relay_url,
+        direct_addrs: record.direct_addrs,
+        last_seen_at: record.last_seen_at.to_rfc3339(),
+        online,
+    }
+}
+
+/// `POST /api/v1/devices/register`：绑定或刷新当前账号下的设备记录。
+pub async fn register_device(
+    State(state): State<AppState>,
+    auth: AuthenticatedSession,
+    Json(payload): Json<RegisterDeviceRequest>,
+) -> Result<Json<DeviceView>, ServerError> {
+    let endpoint_id = EndpointIdStr::parse(&payload.endpoint_id)?;
+    let name = normalize_device_name(&payload.name)?;
+    let wol_mac = payload
+        .wol_mac
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_mac_address)
+        .transpose()?;
+    let wol_broadcast = payload
+        .wol_broadcast
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_wol_broadcast)
+        .transpose()?;
+    let relay_url = normalize_optional_relay_url(payload.relay_url.as_deref())?;
+    let direct_addrs = normalize_direct_addrs(&payload.direct_addrs)?;
+
+    let now = Utc::now();
+    let record = state
+        .store
+        .upsert_device(RegisterDeviceInput {
+            user_id: auth.user.id,
+            endpoint_id: endpoint_id.as_str().to_owned(),
+            name,
+            os: payload.os,
+            favorite: payload.favorite,
+            wol_mac,
+            wol_broadcast,
+            relay_url,
+            direct_addrs,
+            now,
+        })
+        .await?;
+
+    Ok(Json(to_device_view(
+        record,
+        now,
+        state.config.heartbeat_ttl,
+    )))
+}
+
+/// `POST /api/v1/devices/heartbeat`：续期设备在线心跳并按需更新中继与直连地址列表。
+pub async fn heartbeat_device(
+    State(state): State<AppState>,
+    auth: AuthenticatedSession,
+    Json(payload): Json<HeartbeatRequest>,
+) -> Result<Json<DeviceView>, ServerError> {
+    let endpoint_id = EndpointIdStr::parse(&payload.endpoint_id)?;
+    let relay_url = normalize_optional_relay_url(payload.relay_url.as_deref())?;
+    let direct_addrs = payload
+        .direct_addrs
+        .as_deref()
+        .map(normalize_direct_addrs)
+        .transpose()?;
+
+    let now = Utc::now();
+    let record = state
+        .store
+        .heartbeat_device(HeartbeatDeviceInput {
+            user_id: auth.user.id,
+            endpoint_id: endpoint_id.as_str().to_owned(),
+            relay_url,
+            direct_addrs,
+            now,
+        })
+        .await?;
+
+    Ok(Json(to_device_view(
+        record,
+        now,
+        state.config.heartbeat_ttl,
+    )))
+}
+
+/// `GET /api/v1/devices`：返回当前账号全部设备列表，按 `heartbeat_ttl` 实时计算在线态。
+pub async fn list_devices(
+    State(state): State<AppState>,
+    auth: AuthenticatedSession,
+) -> Result<Json<DeviceListResponse>, ServerError> {
+    let now = Utc::now();
+    let records = state.store.list_devices_for_user(auth.user.id).await?;
+    let devices = records
+        .into_iter()
+        .map(|record| to_device_view(record, now, state.config.heartbeat_ttl))
+        .collect();
+    Ok(Json(DeviceListResponse { devices }))
+}
+
+/// `PATCH /api/v1/devices/{endpoint_id}`：局部更新当前账号下设备名称、收藏或 WoL，跨账号严格 404。
+pub async fn patch_device(
+    State(state): State<AppState>,
+    auth: AuthenticatedSession,
+    Path(raw_endpoint_id): Path<String>,
+    Json(payload): Json<PatchDeviceRequest>,
+) -> Result<Json<DeviceView>, ServerError> {
+    let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
+    let name = payload
+        .name
+        .as_deref()
+        .map(normalize_device_name)
+        .transpose()?;
+    let wol_mac = match payload.wol_mac {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) if raw.trim().is_empty() => Some(None),
+        Some(Some(raw)) => Some(Some(normalize_mac_address(&raw)?)),
+    };
+    let wol_broadcast = match payload.wol_broadcast {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) if raw.trim().is_empty() => Some(None),
+        Some(Some(raw)) => Some(Some(normalize_wol_broadcast(&raw)?)),
+    };
+
+    let now = Utc::now();
+    let record = state
+        .store
+        .patch_device(
+            auth.user.id,
+            endpoint_id.as_str().to_owned(),
+            PatchDeviceInput {
+                name,
+                favorite: payload.favorite,
+                wol_mac,
+                wol_broadcast,
+            },
+            now,
+        )
+        .await?;
+
+    Ok(Json(to_device_view(
+        record,
+        now,
+        state.config.heartbeat_ttl,
+    )))
+}
+
+/// `DELETE /api/v1/devices/{endpoint_id}`：仅允许解绑/删除当前账号名下设备，跨账号严格 404。
+pub async fn delete_device(
+    State(state): State<AppState>,
+    auth: AuthenticatedSession,
+    Path(raw_endpoint_id): Path<String>,
+) -> Result<Json<StatusOkResponse>, ServerError> {
+    let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
+    state
+        .store
+        .delete_device(auth.user.id, endpoint_id.as_str().to_owned())
+        .await?;
+    Ok(Json(StatusOkResponse { status: "ok" }))
+}
