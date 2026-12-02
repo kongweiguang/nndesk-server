@@ -2,15 +2,28 @@
 //!
 //! @author kongweiguang
 
-use std::{fs, net::SocketAddr, str::FromStr, time::Duration};
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
 
+use futures_util::StreamExt;
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, endpoint::presets};
+use iroh_relay::{
+    quic::{QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON, QuicClient},
+    tls::CaTlsConfig,
+};
 use nndesk_server::{
     RunningServer,
     config::{CliArgs, RegistrationMode, ServerConfig},
     security::PasswordHashParams,
 };
 use reqwest::Client;
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -28,6 +41,10 @@ async fn embedded_iroh_relay_forwards_real_iroh_1_5_quic_traffic()
         relay_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         public_relay_url: None,
         disable_embedded_relay: false,
+        relay_quic_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        disable_relay_quic: false,
+        relay_tls_cert: None,
+        relay_tls_key: None,
         registration_mode: RegistrationMode::Open,
         invite_code: None,
         heartbeat_ttl: Duration::from_secs(90),
@@ -147,6 +164,10 @@ heartbeat_ttl_secs = 45
         relay_bind: None,
         public_relay_url: None,
         disable_embedded_relay: false,
+        relay_quic_bind: None,
+        disable_relay_quic: false,
+        relay_tls_cert: None,
+        relay_tls_key: None,
         registration_mode: None,
         invite_code: Some("FROM-CLI".to_owned()),
         heartbeat_ttl_secs: None,
@@ -195,5 +216,96 @@ heartbeat_ttl_secs = 45
     };
     assert!(zero_ttl.validate().is_err());
 
+    let unpaired_tls = ServerConfig {
+        relay_tls_cert: Some(PathBuf::from("cert.pem")),
+        relay_tls_key: None,
+        ..ServerConfig::default()
+    };
+    assert!(unpaired_tls.validate().is_err());
+
+    Ok(())
+}
+
+/// 验证内置 QUIC 地址发现（QAD）：`/api/v1/health` 通告真实 UDP 端口与自签发证书 PEM，
+/// 且真实 `QuicClient` 仅凭该证书经 `CaTlsConfig::embedded().with_extra_roots(...)` 校验（零跳过验签）
+/// 成功完成 UDP 握手并获取观测到的外部地址。
+#[tokio::test]
+async fn embedded_relay_qad_advertises_cert_and_reports_observed_addr()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let config = ServerConfig {
+        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        data_dir: dir.path().to_path_buf(),
+        relay_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        public_relay_url: Some("http://127.0.0.1:3340".to_owned()),
+        disable_embedded_relay: false,
+        relay_quic_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        disable_relay_quic: false,
+        relay_tls_cert: None,
+        relay_tls_key: None,
+        registration_mode: RegistrationMode::Open,
+        invite_code: None,
+        heartbeat_ttl: Duration::from_secs(90),
+        session_ttl: Duration::from_secs(3600),
+    };
+    let fast_params = PasswordHashParams {
+        memory_kib: 1024,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let server = RunningServer::start_with_password_params(config, fast_params).await?;
+    let quic_addr = server
+        .relay_quic_addr()
+        .ok_or("启用内置中继与 QAD 时应绑定有效 UDP 地址")?;
+
+    // 1) 从 `/api/v1/health` 读取 `relay_quic_port` 与 `relay_quic_cert_pem`。
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http_client = Client::builder().no_proxy().build()?;
+    let health: Value = http_client
+        .get(format!("{}/api/v1/health", server.http_base_url()))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["relay_quic_port"], u64::from(quic_addr.port()));
+    let cert_pem = health["relay_quic_cert_pem"]
+        .as_str()
+        .ok_or("健康检查响应缺少 relay_quic_cert_pem")?;
+    let extra_roots: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        !extra_roots.is_empty(),
+        "relay_quic_cert_pem 必须包含合法 X.509 证书"
+    );
+
+    // 核实自动签发证书已持久化至 `<data_dir>/relay-qad-cert.pem` 与 `relay-qad-key.pem`。
+    assert!(dir.path().join("relay-qad-cert.pem").exists());
+    assert!(dir.path().join("relay-qad-key.pem").exists());
+
+    // 2) 使用真实 `QuicClient` + `CaTlsConfig::embedded().with_extra_roots(...)` 验证裸 IP（127.0.0.1）与域名（localhost）。
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_client_cfg = CaTlsConfig::embedded()
+        .with_extra_roots(extra_roots)
+        .client_config(provider)?;
+    let client_ep = noq::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let expected_local_addr = client_ep.local_addr()?;
+    let quic_client = QuicClient::new(client_ep.clone(), tls_client_cfg);
+
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        quic_client.create_conn(quic_addr, "127.0.0.1"),
+    )
+    .await??;
+    let mut observed_stream = conn.observed_external_addr();
+    let observed = tokio::time::timeout(Duration::from_secs(5), observed_stream.next())
+        .await?
+        .ok_or("QAD 连接未收到服务端上报的观测外部地址")?;
+    let observed_canonical = SocketAddr::new(observed.ip().to_canonical(), observed.port());
+    assert_eq!(observed_canonical, expected_local_addr);
+
+    conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+    client_ep.wait_idle().await;
+    server.shutdown().await?;
     Ok(())
 }

@@ -7,6 +7,7 @@ pub mod domain;
 pub mod error;
 pub mod http;
 pub mod relay;
+mod relay_tls;
 pub mod security;
 pub mod storage;
 
@@ -31,6 +32,7 @@ const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct RunningServer {
     http_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
+    relay_quic_addr: Option<SocketAddr>,
     advertised_relay_url: Option<String>,
     embedded_relay_enabled: bool,
     relay: EmbeddedRelay,
@@ -54,8 +56,11 @@ impl RunningServer {
         let store = SqliteStore::open(&config.database_path())?;
         let relay = EmbeddedRelay::start(&config).await?;
         let relay_addr = relay.bound_addr();
+        let relay_quic_addr = relay.quic_bound_addr();
         let advertised_relay_url = relay.advertised_url().map(str::to_owned);
         let embedded_relay_enabled = relay.is_embedded_enabled();
+        let relay_quic_port = relay_quic_addr.map(|addr| addr.port());
+        let relay_quic_cert_pem = relay.quic_cert_pem().map(str::to_owned);
 
         let state = AppState {
             config: Arc::new(config.clone()),
@@ -64,6 +69,8 @@ impl RunningServer {
             password_params: checked_params,
             advertised_relay_url: advertised_relay_url.clone(),
             embedded_relay_enabled,
+            relay_quic_port,
+            relay_quic_cert_pem,
         };
         let router = build_router(state);
 
@@ -104,6 +111,7 @@ impl RunningServer {
         info!(
             http_bind = %http_addr,
             relay_bind = ?relay_addr,
+            relay_quic_bind = ?relay_quic_addr,
             relay_url = ?advertised_relay_url,
             registration_mode = config.registration_mode.as_str(),
             "nndesk-server 已就绪"
@@ -112,6 +120,7 @@ impl RunningServer {
         Ok(Self {
             http_addr,
             relay_addr,
+            relay_quic_addr,
             advertised_relay_url,
             embedded_relay_enabled,
             relay,
@@ -133,6 +142,11 @@ impl RunningServer {
     /// 返回内置 Iroh Relay 实际监听地址（禁用内置中继时返回 `None`）。
     pub fn relay_addr(&self) -> Option<SocketAddr> {
         self.relay_addr
+    }
+
+    /// 返回内置 Iroh Relay QUIC 地址发现（QAD）实际监听的 UDP 套接字地址（禁用时返回 `None`）。
+    pub fn relay_quic_addr(&self) -> Option<SocketAddr> {
+        self.relay_quic_addr
     }
 
     /// 返回健康检查对外通告的中继地址。

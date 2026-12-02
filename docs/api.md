@@ -13,7 +13,7 @@
 
 ## 2. 客户端标准接入流程
 
-1. 调用 `GET /api/v1/health` 探测连通性，读取 `relay_url`（自动配置 Iroh `RelayPolicy::Custom([relay_url])`）与 `registration_mode`。
+1. 调用 `GET /api/v1/health` 探测连通性，读取 `relay_url`、`relay_quic_port`（UDP QAD 端口，默认 `7842`）、`relay_quic_cert_pem`（QAD 证书固定 PEM）与 `registration_mode`，自动配置 Iroh `RelayPolicy::Custom([relay_url])` 与自定义 QAD 端口/额外信任根证书（严禁跳过 TLS 校验）。
 2. 调用 `POST /api/v1/auth/register` 或 `POST /api/v1/auth/login` 获取 `token` 与 `expires_at`（客户端将 `token` 存入加密 `SecretVault`）。
 3. 应用启动后调用 `POST /api/v1/devices/register` 将本机持久 `endpoint_id`、设备名、操作系统、当前中继与直连地址绑定到账号。
 4. 按推荐周期（如每 `30s`，严格小于服务端默认 `heartbeat_ttl = 90s`）调用 `POST /api/v1/devices/heartbeat` 续期在线态并上报最新直连地址。
@@ -69,6 +69,8 @@
   "version": "0.1.0",
   "relay_url": "https://relay.example.com",
   "embedded_relay_enabled": true,
+  "relay_quic_port": 7842,
+  "relay_quic_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
   "registration_mode": "open"
 }
 ```
@@ -79,7 +81,11 @@
 | `version` | `string` | 服务端语义版本号 |
 | `relay_url` | `string \| null` | 客户端应连接的自定义 Iroh Relay 地址；若禁用内置中继且未配置 `--public-relay-url` 则为 `null` |
 | `embedded_relay_enabled` | `bool` | 是否启用了内置 `iroh-relay` |
+| `relay_quic_port` | `u16 \| null` | 内置 QUIC 地址发现（QAD）实际监听的 UDP 端口（默认 `7842`）；禁用内置中继或 `--disable-relay-quic` 时为 `null` |
+| `relay_quic_cert_pem` | `string \| null` | 内置 QUIC QAD 服务公钥证书 PEM，供客户端通过 `CaTlsConfig::embedded().with_extra_roots(...)` 执行精确证书固定校验，支持裸 IP 自建部署安全完成 UDP 打洞探测 |
 | `registration_mode` | `string` | `"open"` \| `"closed"` \| `"invite"` |
+
+> **防火墙提示**：云服务器安全组/防火墙**必须放行 UDP 7842**（或自定义 `--relay-quic-bind` 端口），否则客户端无法通过自建服完成 QUIC 地址发现（QAD）与跨网 P2P UDP 打洞，只能退化为纯中继转发。
 
 ---
 

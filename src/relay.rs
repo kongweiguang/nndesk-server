@@ -1,7 +1,8 @@
-//! 内置真实 `iroh-relay 1.5` 中继服务封装：与客户端 `iroh 1.5.0` 协议完全兼容，端到端加密透传。
+//! 内置真实 `iroh-relay 1.5` 中继与 QUIC 地址发现（QAD）服务封装。
 //!
-//! 生产部署可直接配合 Nginx/Caddy 反向代理终止 HTTPS（并升级 WebSocket `/relay`），
-//! 或通过 `--disable-embedded-relay` 关闭内置中继并仅对外通告 `--public-relay-url`。
+//! - HTTP/WebSocket `/relay` 与客户端 `iroh 1.5.0` 协议完全兼容，端到端加密透传；
+//! - 默认同时启用 UDP QUIC 地址发现（QAD，默认 `0.0.0.0:7842`），帮助跨 NAT 客户端观测公网映射地址并完成 P2P 打洞；
+//! - 支持 `--disable-embedded-relay` 关闭内置中继并仅对外通告 `--public-relay-url`，或 `--disable-relay-quic` 单独关闭 QAD。
 //!
 //! @author kongweiguang
 
@@ -11,7 +12,7 @@ use std::{
 };
 
 use iroh_relay::server::{
-    RelayConfig as IrohRelayConfig, Server as IrohRelayServer,
+    QuicConfig as IrohQuicConfig, RelayConfig as IrohRelayConfig, Server as IrohRelayServer,
     ServerConfig as IrohRelayServerConfig,
 };
 use tracing::{info, warn};
@@ -19,19 +20,22 @@ use tracing::{info, warn};
 use crate::{
     config::{ServerConfig, validate_relay_url_str},
     error::ServerError,
+    relay_tls::load_or_generate_qad_tls,
 };
 
 const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 运行期内置中继句柄，支持观测实际监听套接字、对外通告 URL 与有界优雅关闭。
+/// 运行期内置中继句柄，支持观测 HTTP/QUIC QAD 实际监听套接字、证书固定 PEM 与有界优雅关闭。
 pub struct EmbeddedRelay {
     server: Option<IrohRelayServer>,
     bound_addr: Option<SocketAddr>,
+    quic_bound_addr: Option<SocketAddr>,
+    quic_cert_pem: Option<String>,
     advertised_url: Option<String>,
 }
 
 impl EmbeddedRelay {
-    /// 根据服务端配置启动内置 `iroh-relay` 服务，或在禁用模式下仅保留外部通告地址。
+    /// 根据服务端配置启动内置 `iroh-relay`（及可选 QUIC QAD）服务，或在禁用模式下仅保留外部通告地址。
     pub async fn start(config: &ServerConfig) -> Result<Self, ServerError> {
         let normalized_public_url = config
             .public_relay_url
@@ -47,6 +51,8 @@ impl EmbeddedRelay {
             return Ok(Self {
                 server: None,
                 bound_addr: None,
+                quic_bound_addr: None,
+                quic_cert_pem: None,
                 advertised_url: normalized_public_url,
             });
         }
@@ -55,6 +61,15 @@ impl EmbeddedRelay {
         let mut server_cfg = IrohRelayServerConfig::default();
         server_cfg.relay = Some(relay_cfg);
 
+        let mut quic_cert_pem = None;
+        if !config.disable_relay_quic {
+            let tls_material = load_or_generate_qad_tls(config, normalized_public_url.as_deref())?;
+            let mut quic_cfg = IrohQuicConfig::new(config.relay_quic_bind);
+            quic_cfg.server_config = Some(tls_material.server_config);
+            server_cfg.quic = Some(quic_cfg);
+            quic_cert_pem = Some(tls_material.cert_pem);
+        }
+
         let server = IrohRelayServer::spawn(server_cfg)
             .await
             .map_err(|err| ServerError::Relay(format!("启动内置 Iroh Relay 失败：{err}")))?;
@@ -62,6 +77,7 @@ impl EmbeddedRelay {
         let bound_addr = server
             .http_addr()
             .ok_or_else(|| ServerError::Relay("内置 Iroh Relay 未返回有效监听地址".to_owned()))?;
+        let quic_bound_addr = server.quic_addr();
 
         let advertised_url = match normalized_public_url {
             Some(url) => Some(url),
@@ -80,6 +96,7 @@ impl EmbeddedRelay {
 
         info!(
             relay_bind = %bound_addr,
+            relay_quic_bind = ?quic_bound_addr,
             advertised_url = ?advertised_url,
             "内置 Iroh Relay 中继服务已启动"
         );
@@ -87,6 +104,8 @@ impl EmbeddedRelay {
         Ok(Self {
             server: Some(server),
             bound_addr: Some(bound_addr),
+            quic_bound_addr,
+            quic_cert_pem,
             advertised_url,
         })
     }
@@ -96,9 +115,19 @@ impl EmbeddedRelay {
         self.server.is_some()
     }
 
-    /// 返回内置中继实际绑定的本地 TCP 套接字地址（禁用时返回 `None`）。
+    /// 返回内置中继 HTTP/WebSocket 实际绑定的本地 TCP 套接字地址（禁用时返回 `None`）。
     pub fn bound_addr(&self) -> Option<SocketAddr> {
         self.bound_addr
+    }
+
+    /// 返回内置 QUIC 地址发现（QAD）实际绑定的 UDP 套接字地址（禁用时返回 `None`）。
+    pub fn quic_bound_addr(&self) -> Option<SocketAddr> {
+        self.quic_bound_addr
+    }
+
+    /// 返回 QUIC QAD 服务使用的公钥证书 PEM，供 `/api/v1/health` 下发给客户端做精确证书固定校验。
+    pub fn quic_cert_pem(&self) -> Option<&str> {
+        self.quic_cert_pem.as_deref()
     }
 
     /// 返回面向 `/api/v1/health` 与客户端自发现的对外中继 URL。
@@ -106,7 +135,7 @@ impl EmbeddedRelay {
         self.advertised_url.as_deref()
     }
 
-    /// 在有界超时预算内优雅关闭内置 `iroh-relay`，释放监听端口与后台任务。
+    /// 在有界超时预算内优雅关闭内置 `iroh-relay` 与 QUIC QAD，释放监听端口与后台任务。
     pub async fn shutdown(self) {
         let Some(server) = self.server else {
             return;

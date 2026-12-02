@@ -16,7 +16,11 @@ use crate::error::ServerError;
 pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:21116";
 /// 默认内置 Iroh Relay 监听地址。
 pub const DEFAULT_RELAY_BIND: &str = "0.0.0.0:3340";
-/// 默认数据目录（存放 SQLite 数据库文件）。
+/// 默认内置 Iroh Relay QUIC 地址发现（QAD）UDP 监听地址。
+pub const DEFAULT_RELAY_QUIC_BIND: &str = "0.0.0.0:7842";
+/// 默认内置 Iroh Relay QUIC 地址发现（QAD）UDP 端口。
+pub const DEFAULT_RELAY_QUIC_PORT: u16 = 7842;
+/// 默认数据目录（存放 SQLite 数据库文件与自动签发的 QAD 证书）。
 pub const DEFAULT_DATA_DIR: &str = "./data";
 /// 默认设备在线心跳有效期（秒）。
 pub const DEFAULT_HEARTBEAT_TTL_SECS: u64 = 90;
@@ -85,6 +89,26 @@ pub struct CliArgs {
     )]
     pub disable_embedded_relay: bool,
 
+    /// 内置 Iroh Relay QUIC 地址发现（QAD）UDP 监听地址（默认 0.0.0.0:7842）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_QUIC_BIND")]
+    pub relay_quic_bind: Option<SocketAddr>,
+
+    /// 禁用内置 Iroh Relay 的 QUIC/UDP 地址发现（QAD）服务。
+    #[arg(
+        long,
+        env = "NNDESK_SERVER_DISABLE_RELAY_QUIC",
+        default_value_t = false
+    )]
+    pub disable_relay_quic: bool,
+
+    /// 自定义 QUIC QAD 服务使用的 TLS 证书链 PEM 路径（须与 `--relay-tls-key` 成对配置）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_TLS_CERT")]
+    pub relay_tls_cert: Option<PathBuf>,
+
+    /// 自定义 QUIC QAD 服务使用的 TLS 私钥 PEM 路径（须与 `--relay-tls-cert` 成对配置）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_TLS_KEY")]
+    pub relay_tls_key: Option<PathBuf>,
+
     /// 账号注册模式：open / closed / invite。
     #[arg(long, env = "NNDESK_SERVER_REGISTRATION_MODE", value_enum)]
     pub registration_mode: Option<RegistrationMode>,
@@ -111,6 +135,10 @@ pub struct FileConfig {
     pub relay_bind: Option<SocketAddr>,
     pub public_relay_url: Option<String>,
     pub disable_embedded_relay: Option<bool>,
+    pub relay_quic_bind: Option<SocketAddr>,
+    pub disable_relay_quic: Option<bool>,
+    pub relay_tls_cert: Option<PathBuf>,
+    pub relay_tls_key: Option<PathBuf>,
     pub registration_mode: Option<RegistrationMode>,
     pub invite_code: Option<String>,
     pub heartbeat_ttl_secs: Option<u64>,
@@ -125,6 +153,10 @@ pub struct ServerConfig {
     pub relay_bind: SocketAddr,
     pub public_relay_url: Option<String>,
     pub disable_embedded_relay: bool,
+    pub relay_quic_bind: SocketAddr,
+    pub disable_relay_quic: bool,
+    pub relay_tls_cert: Option<PathBuf>,
+    pub relay_tls_key: Option<PathBuf>,
     pub registration_mode: RegistrationMode,
     pub invite_code: Option<String>,
     pub heartbeat_ttl: Duration,
@@ -132,7 +164,7 @@ pub struct ServerConfig {
 }
 
 impl Default for ServerConfig {
-    /// 返回默认开发/快速启动配置（开放注册、内置中继、90s 心跳超时）。
+    /// 返回默认开发/快速启动配置（开放注册、内置中继含 UDP 7842 QAD、90s 心跳超时）。
     fn default() -> Self {
         Self {
             bind: SocketAddr::from(([0, 0, 0, 0], 21116)),
@@ -140,6 +172,10 @@ impl Default for ServerConfig {
             relay_bind: SocketAddr::from(([0, 0, 0, 0], 3340)),
             public_relay_url: None,
             disable_embedded_relay: false,
+            relay_quic_bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_RELAY_QUIC_PORT)),
+            disable_relay_quic: false,
+            relay_tls_cert: None,
+            relay_tls_key: None,
             registration_mode: RegistrationMode::Open,
             invite_code: None,
             heartbeat_ttl: Duration::from_secs(DEFAULT_HEARTBEAT_TTL_SECS),
@@ -175,6 +211,14 @@ impl ServerConfig {
             .transpose()?;
         let disable_embedded_relay =
             cli.disable_embedded_relay || file_cfg.disable_embedded_relay.unwrap_or(false);
+        let relay_quic_bind = cli
+            .relay_quic_bind
+            .or(file_cfg.relay_quic_bind)
+            .unwrap_or(defaults.relay_quic_bind);
+        let disable_relay_quic =
+            cli.disable_relay_quic || file_cfg.disable_relay_quic.unwrap_or(false);
+        let relay_tls_cert = cli.relay_tls_cert.or(file_cfg.relay_tls_cert);
+        let relay_tls_key = cli.relay_tls_key.or(file_cfg.relay_tls_key);
         let registration_mode = cli
             .registration_mode
             .or(file_cfg.registration_mode)
@@ -199,6 +243,10 @@ impl ServerConfig {
             relay_bind,
             public_relay_url,
             disable_embedded_relay,
+            relay_quic_bind,
+            disable_relay_quic,
+            relay_tls_cert,
+            relay_tls_key,
             registration_mode,
             invite_code,
             heartbeat_ttl: Duration::from_secs(heartbeat_ttl_secs),
@@ -208,10 +256,16 @@ impl ServerConfig {
         Ok(config)
     }
 
-    /// 校验配置不变量：包括 `public_relay_url` 格式、`invite` 模式下邀请码非空及 TTL 上下限。
+    /// 校验配置不变量：包括 `public_relay_url` 格式、TLS 证书密钥成对、`invite` 邀请码及 TTL 范围。
     pub fn validate(&self) -> Result<(), ServerError> {
         if let Some(raw_url) = &self.public_relay_url {
             validate_relay_url_str(raw_url)?;
+        }
+        if self.relay_tls_cert.is_some() != self.relay_tls_key.is_some() {
+            return Err(ServerError::Config(
+                "自定义 Relay TLS 证书与私钥（--relay-tls-cert / --relay-tls-key）必须成对配置或同时省略"
+                    .to_owned(),
+            ));
         }
         if self.registration_mode == RegistrationMode::Invite
             && self

@@ -36,6 +36,8 @@ pub struct AppState {
     pub password_params: PasswordHashParams,
     pub advertised_relay_url: Option<String>,
     pub embedded_relay_enabled: bool,
+    pub relay_quic_port: Option<u16>,
+    pub relay_quic_cert_pem: Option<String>,
 }
 
 /// 经 `Authorization: Bearer <token>` 认证通过后的当前请求上下文。
@@ -112,10 +114,12 @@ struct HealthResponse {
     version: &'static str,
     relay_url: Option<String>,
     embedded_relay_enabled: bool,
+    relay_quic_port: Option<u16>,
+    relay_quic_cert_pem: Option<String>,
     registration_mode: &'static str,
 }
 
-/// `GET /api/v1/health`：返回服务健康状态、版本、自发现中继地址及当前注册策略。
+/// `GET /api/v1/health`：返回服务健康状态、版本、自发现中继地址、QAD UDP 端口/固定证书及注册策略。
 async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     let mode: RegistrationMode = state.config.registration_mode;
     Json(HealthResponse {
@@ -123,6 +127,8 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         version: env!("CARGO_PKG_VERSION"),
         relay_url: state.advertised_relay_url.clone(),
         embedded_relay_enabled: state.embedded_relay_enabled,
+        relay_quic_port: state.relay_quic_port,
+        relay_quic_cert_pem: state.relay_quic_cert_pem.clone(),
         registration_mode: mode.as_str(),
     })
 }
