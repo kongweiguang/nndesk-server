@@ -5,26 +5,30 @@
 use axum::{
     Json,
     extract::{Path, State},
+    http::Uri,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     domain::{
-        DeviceOs, DeviceRecord, EndpointIdStr, normalize_device_name, normalize_direct_addrs,
-        normalize_mac_address, normalize_optional_relay_url, normalize_wol_broadcast,
+        DeviceOs, DeviceRecord, DeviceRole, EndpointIdStr, normalize_device_name,
+        normalize_direct_addrs, normalize_mac_address, normalize_optional_relay_url,
+        normalize_wol_broadcast, resolve_device_role,
     },
     error::ServerError,
     http::{AppState, AuthenticatedSession, auth::StatusOkResponse},
     storage::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
 };
 
-/// 绑定或更新本机设备的请求载荷。
+/// 绑定或更新本机设备的请求载荷（`os` 与 `role` 在领域层统一解析以输出结构化 `400 invalid_input`）。
 #[derive(Debug, Deserialize)]
 pub struct RegisterDeviceRequest {
     pub endpoint_id: String,
     pub name: String,
-    pub os: DeviceOs,
+    pub os: String,
+    #[serde(default)]
+    pub role: Option<String>,
     #[serde(default)]
     pub favorite: Option<bool>,
     #[serde(default)]
@@ -68,12 +72,13 @@ pub struct PatchDeviceRequest {
     pub wol_broadcast: Option<Option<String>>,
 }
 
-/// 面向客户端的设备 JSON 视图，动态携带基于 `heartbeat_ttl` 计算的 `online` 字段。
+/// 面向客户端的设备 JSON 视图，动态携带设备角色 `role` 与基于 `heartbeat_ttl` 计算的 `online` 字段。
 #[derive(Debug, Serialize)]
 pub struct DeviceView {
     pub endpoint_id: String,
     pub name: String,
     pub os: DeviceOs,
+    pub role: DeviceRole,
     pub favorite: bool,
     pub wol_mac: Option<String>,
     pub wol_broadcast: Option<String>,
@@ -84,9 +89,15 @@ pub struct DeviceView {
 }
 
 /// `GET /api/v1/devices` 响应载荷。
+///
+/// 向后兼容设计：
+/// - `devices` 默认仅包含 `role == Host` 的受控桌面主机，保护旧版桌面端不被移动端 OS 污染；
+/// - `controller_endpoint_ids` 始终返回当前账号下已注册的所有 `Controller` 节点 `endpoint_id`，
+///   旧版 JSON 客户端自动忽略未知字段，新版客户端可直接合成同账号免 PIN `trusted_peers` 白名单。
 #[derive(Debug, Serialize)]
 pub struct DeviceListResponse {
     pub devices: Vec<DeviceView>,
+    pub controller_endpoint_ids: Vec<String>,
 }
 
 /// 将领域层 `DeviceRecord` 投影为对外 JSON 视图并实时判定在线状态。
@@ -100,6 +111,7 @@ fn to_device_view(
         endpoint_id: record.endpoint_id,
         name: record.name,
         os: record.os,
+        role: record.role,
         favorite: record.favorite,
         wol_mac: record.wol_mac,
         wol_broadcast: record.wol_broadcast,
@@ -110,7 +122,33 @@ fn to_device_view(
     }
 }
 
-/// `POST /api/v1/devices/register`：绑定或刷新当前账号下的设备记录。
+/// 解析 `GET /api/v1/devices` 的可选查询参数 `include_controllers`（默认 `false`）。
+///
+/// 设计原因：直接基于 `url::form_urlencoded` 解析而非依赖额外 Extractor，确保非法布尔值统一返回
+/// 结构化 JSON `400 invalid_input`，而非纯文本拒绝响应。
+fn parse_include_controllers(raw_query: Option<&str>) -> Result<bool, ServerError> {
+    let Some(query) = raw_query else {
+        return Ok(false);
+    };
+    let mut include_controllers = false;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == "include_controllers" {
+            include_controllers = match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" | "" => false,
+                other => {
+                    return Err(ServerError::invalid_input(
+                        "include_controllers",
+                        format!("不支持的布尔参数值 `{other}`，仅允许 true 或 false"),
+                    ));
+                }
+            };
+        }
+    }
+    Ok(include_controllers)
+}
+
+/// `POST /api/v1/devices/register`：绑定或刷新当前账号下的受控主机或移动端主控节点记录。
 pub async fn register_device(
     State(state): State<AppState>,
     auth: AuthenticatedSession,
@@ -118,6 +156,15 @@ pub async fn register_device(
 ) -> Result<Json<DeviceView>, ServerError> {
     let endpoint_id = EndpointIdStr::parse(&payload.endpoint_id)?;
     let name = normalize_device_name(&payload.name)?;
+    let os = DeviceOs::parse(&payload.os)?;
+    let requested_role = payload
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(DeviceRole::parse)
+        .transpose()?;
+    let role = resolve_device_role(os, requested_role)?;
     let wol_mac = payload
         .wol_mac
         .as_deref()
@@ -142,7 +189,8 @@ pub async fn register_device(
             user_id: auth.user.id,
             endpoint_id: endpoint_id.as_str().to_owned(),
             name,
-            os: payload.os,
+            os,
+            role,
             favorite: payload.favorite,
             wol_mac,
             wol_broadcast,
@@ -192,18 +240,31 @@ pub async fn heartbeat_device(
     )))
 }
 
-/// `GET /api/v1/devices`：返回当前账号全部设备列表，按 `heartbeat_ttl` 实时计算在线态。
+/// `GET /api/v1/devices`：默认仅在 `devices` 返回受控主机（`role == Host`），并始终附带
+/// `controller_endpoint_ids` 供被控主机合成同账号免 PIN 信任白名单；携带 `?include_controllers=true`
+/// 时 `devices` 返回当前账号下的全部设备。
 pub async fn list_devices(
     State(state): State<AppState>,
     auth: AuthenticatedSession,
+    uri: Uri,
 ) -> Result<Json<DeviceListResponse>, ServerError> {
+    let include_controllers = parse_include_controllers(uri.query())?;
     let now = Utc::now();
     let records = state.store.list_devices_for_user(auth.user.id).await?;
+    let controller_endpoint_ids = records
+        .iter()
+        .filter(|record| record.role == DeviceRole::Controller)
+        .map(|record| record.endpoint_id.clone())
+        .collect();
     let devices = records
         .into_iter()
+        .filter(|record| include_controllers || record.role == DeviceRole::Host)
         .map(|record| to_device_view(record, now, state.config.heartbeat_ttl))
         .collect();
-    Ok(Json(DeviceListResponse { devices }))
+    Ok(Json(DeviceListResponse {
+        devices,
+        controller_endpoint_ids,
+    }))
 }
 
 /// `PATCH /api/v1/devices/{endpoint_id}`：局部更新当前账号下设备名称、收藏或 WoL，跨账号严格 404。

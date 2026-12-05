@@ -48,11 +48,15 @@ pub struct AuthResponse {
 }
 
 /// `GET /api/v1/auth/me` 响应载荷。
+///
+/// 语义约定：`device_count` 统计名下受控主机（`role == 'host'`）数量，与默认 `GET /api/v1/devices`
+/// 的 `devices` 条数一致；`controller_count` 统计名下主控端节点（`role == 'controller'`）数量。
 #[derive(Debug, Serialize)]
 pub struct MeResponse {
     pub id: String,
     pub username: String,
     pub device_count: u64,
+    pub controller_count: u64,
 }
 
 /// 通用成功确认载荷。
@@ -197,12 +201,15 @@ pub async fn logout(
     Ok(Json(StatusOkResponse { status: "ok" }))
 }
 
-/// `GET /api/v1/auth/me`：返回当前登录账号信息及名下已绑定设备数量。
+/// `GET /api/v1/auth/me`：返回当前登录账号信息及名下受控主机数与主控端节点数。
 pub async fn me(
     State(state): State<AppState>,
     auth: AuthenticatedSession,
 ) -> Result<Json<MeResponse>, ServerError> {
-    let Some((user, device_count)) = state.store.get_user_with_device_count(auth.user.id).await?
+    let Some((user, counts)) = state
+        .store
+        .get_user_with_device_counts(auth.user.id)
+        .await?
     else {
         return Err(ServerError::Unauthorized(
             "当前会话所属用户不存在".to_owned(),
@@ -211,6 +218,7 @@ pub async fn me(
     Ok(Json(MeResponse {
         id: user.id,
         username: user.username,
-        device_count,
+        device_count: counts.host_count,
+        controller_count: counts.controller_count,
     }))
 }

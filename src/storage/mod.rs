@@ -7,7 +7,7 @@
 
 mod devices;
 
-pub use devices::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput};
+pub use devices::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput, UserDeviceCounts};
 
 use std::{
     fs,
@@ -28,7 +28,7 @@ use crate::{
     error::ServerError,
 };
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// 线程安全、支持异步调用的 SQLite 持久化仓库。
 #[derive(Clone)]
@@ -129,11 +129,14 @@ impl SqliteStore {
         .await
     }
 
-    /// 按用户主键查询账号记录与名下设备数量。
-    pub async fn get_user_with_device_count(
+    /// 按用户主键查询账号记录及受控主机（`Host`）与主控端（`Controller`）分类数量。
+    ///
+    /// 设计说明：将受控主机数与纯主控端数显式拆分统计，保证 `/api/v1/auth/me` 的 `device_count`
+    /// 与默认 `GET /api/v1/devices` 返回的受控主机列表条数严格一致，不被移动端登录节点放大。
+    pub async fn get_user_with_device_counts(
         &self,
         user_id: String,
-    ) -> Result<Option<(UserRecord, u64)>, ServerError> {
+    ) -> Result<Option<(UserRecord, UserDeviceCounts)>, ServerError> {
         self.with_conn(move |conn| {
             let Some(user) = conn
                 .query_row(
@@ -148,16 +151,21 @@ impl SqliteStore {
             else {
                 return Ok(None);
             };
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(1) FROM devices WHERE user_id = ?1",
-                    params![user.id],
-                    |row| row.get(0),
-                )
-                .map_err(map_sqlite_err)?;
-            Ok(Some((user, count.max(0) as u64)))
+            let counts = devices::query_user_device_counts(conn, &user.id)?;
+            Ok(Some((user, counts)))
         })
         .await
+    }
+
+    /// 按用户主键查询账号记录与名下受控主机（`role == 'host'`）数量（向后兼容统计入口）。
+    pub async fn get_user_with_device_count(
+        &self,
+        user_id: String,
+    ) -> Result<Option<(UserRecord, u64)>, ServerError> {
+        Ok(self
+            .get_user_with_device_counts(user_id)
+            .await?
+            .map(|(user, counts)| (user, counts.host_count)))
     }
 
     /// 持久化新会话记录（数据库仅存储 Bearer Token 的 BLAKE3 摘要，绝不存明文）。
@@ -373,6 +381,7 @@ fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
                 endpoint_id TEXT NOT NULL,
                 name TEXT NOT NULL,
                 os TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'host',
                 favorite INTEGER NOT NULL DEFAULT 0,
                 wol_mac TEXT,
                 wol_broadcast TEXT,
@@ -391,13 +400,52 @@ fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         let applied_at = Utc::now().to_rfc3339();
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            params![CURRENT_SCHEMA_VERSION, applied_at],
+            params![1_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    if current < 2 {
+        // v1 -> v2 平滑升级：幂等检测列存在性，为存量 v1 库无损补齐 role 列（存量记录默认 'host'）。
+        if !table_has_column(&tx, "devices", "role")? {
+            tx.execute_batch("ALTER TABLE devices ADD COLUMN role TEXT NOT NULL DEFAULT 'host';")
+                .map_err(map_sqlite_err)?;
+        }
+        tx.execute(
+            "UPDATE devices SET role = 'controller'
+             WHERE LOWER(os) IN ('android', 'ios') AND role != 'controller'",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![2_i64, applied_at],
         )
         .map_err(map_sqlite_err)?;
     }
 
     tx.commit().map_err(map_sqlite_err)?;
     Ok(())
+}
+
+/// 在迁移事务内通过 `pragma_table_info` 安全检测目标表是否已包含指定列，确保 `ALTER TABLE` 幂等重入。
+fn table_has_column(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<bool, ServerError> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_table_info(?1) WHERE LOWER(name) = LOWER(?2)
+             )",
+            params![table, column],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(exists != 0)
 }
 
 /// 将 SQLite 行映射为 `UserRecord`。

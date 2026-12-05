@@ -1,7 +1,7 @@
 <!-- @author kongweiguang -->
-# NNDesk Server HTTP/JSON API 对接文档（v1）
+# NNDesk Server HTTP/JSON API 对接文档（v1，向后兼容移动端扩展）
 
-本文档面向 `nndesk-desktop` / `nndesk-host` 客户端开发与联调，自包含全部接口路径、认证规范、请求/响应字段语义、错误码与联调步骤，无需阅读服务端源码即可直接对接。
+本文档面向 `nndesk-desktop` / `nndesk-host` / `nndesk-mobile` 客户端开发与联调，自包含全部接口路径、认证规范、受控主机（`host`）与纯主控端（`controller`）角色模型、请求/响应字段语义、错误码与联调步骤，无需阅读服务端源码即可直接对接。
 
 ## 1. 职责与前置约定
 
@@ -13,12 +13,24 @@
 
 ## 2. 客户端标准接入流程
 
+### 2.1 桌面受控端 / 一体端（`nndesk-desktop` / `nndesk-host`，`role = "host"`）
+
 1. 调用 `GET /api/v1/health` 探测连通性，读取 `relay_url`、`relay_quic_port`（UDP QAD 端口，默认 `7842`）、`relay_quic_cert_pem`（QAD 证书固定 PEM）与 `registration_mode`，自动配置 Iroh `RelayPolicy::Custom([relay_url])` 与自定义 QAD 端口/额外信任根证书（严禁跳过 TLS 校验）。
 2. 调用 `POST /api/v1/auth/register` 或 `POST /api/v1/auth/login` 获取 `token` 与 `expires_at`（客户端将 `token` 存入加密 `SecretVault`）。
-3. 应用启动后调用 `POST /api/v1/devices/register` 将本机持久 `endpoint_id`、设备名、操作系统、当前中继与直连地址绑定到账号。
+3. 应用启动后调用 `POST /api/v1/devices/register`（`os: "windows" | "macos" | "linux"`，`role` 可省略默认 `"host"`）将本机持久 `endpoint_id`、设备名、操作系统、当前中继与直连地址绑定到账号。
 4. 按推荐周期（如每 `30s`，严格小于服务端默认 `heartbeat_ttl = 90s`）调用 `POST /api/v1/devices/heartbeat` 续期在线态并上报最新直连地址。
-5. 调用 `GET /api/v1/devices` 拉取当前账号全部设备列表，按 `online` 渲染在线/离线态，并使用 `endpoint_id` + `relay_url` + `direct_addrs` 发起 Iroh P2P 连接。
+5. 调用 `GET /api/v1/devices` 拉取名下受控主机列表 `devices`（用于渲染本地设备簿），并读取响应顶层 `controller_endpoint_ids` 与 `devices[*].endpoint_id` 一并合成「同账号免 PIN 控制」`trusted_peers` 白名单。
 6. 退出登录时调用 `POST /api/v1/auth/logout` 吊销当前会话令牌并清理本地缓存。
+
+### 2.2 移动端纯主控端（`nndesk-mobile`，`role = "controller"`）
+
+1. 探测 `GET /api/v1/health` 并登录获取移动端独立会话 `token`。
+2. 调用 `POST /api/v1/devices/register` 上报手机持久 `endpoint_id`、`os: "android" | "ios"`、`role: "controller"`（未传 `role` 时服务端自动推导为 `"controller"`；若连接未升级的旧版 `v0.1.0` 服务端遇到 `400 invalid_input`，移动端可降级进入仅口令/PIN 辅助模式，仍正常拉取电脑列表）。
+3. 调用 `GET /api/v1/devices` 拉取「我的电脑」列表：默认响应仅返回 `role == "host"` 的受控桌面主机，天然不含手机自身或其他平板节点，可直接按 `online` 与 `favorite` 渲染。
+4. **退出登录 / 解绑吊销顺序（安全必守）**：
+   - **第 1 步（令牌有效期内）**：先调用 `DELETE /api/v1/devices/{mobile_endpoint_id}` 立即从服务端移除该 `controller` 节点，使其立刻从同账号 `controller_endpoint_ids` 免密白名单中剔除（阻断已退出或丢失手机继续免 PIN 接入电脑的风险）；
+   - **第 2 步**：再调用 `POST /api/v1/auth/logout` 吊销当前手机的 Bearer 会话令牌，最后清除本地加密凭据。
+   > 注意：切勿先调用 `logout` 再调用 `DELETE`，否则令牌在 `logout` 后立即失效（`401`），会导致解绑请求被拒绝。
 
 ## 3. 统一错误格式与状态码
 
@@ -47,7 +59,7 @@
 
 | HTTP 状态码 | `error.code` | 业务语义 |
 | --- | --- | --- |
-| `400` | `invalid_input` | 字段缺失、格式非法（用户名/密码/MAC/URL/SocketAddr/OS） |
+| `400` | `invalid_input` | 字段缺失、格式非法（用户名/密码/MAC/URL/SocketAddr/OS/Role/查询布尔参数）或移动端伪报 `role = "host"` |
 | `401` | `unauthorized` | 未带 Bearer 令牌、令牌无效/过期/已注销、用户名或密码错误、账号已禁用 |
 | `403` | `forbidden` | 注册已关闭（`closed`）或邀请码错误/缺失（`invite`） |
 | `404` | `not_found` | 设备不存在或**不属于当前登录账号**（跨账号统一 404 防存在性泄露） |
@@ -155,7 +167,7 @@
 
 ### 4.5 `GET /api/v1/auth/me`（需要 Bearer 鉴权）
 
-获取当前登录账号概要与名下设备数量。
+获取当前登录账号概要与名下受控主机数、主控端节点数。
 
 **响应（`200 OK`）**：
 
@@ -163,23 +175,28 @@
 {
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "username": "alice",
-  "device_count": 2
+  "device_count": 2,
+  "controller_count": 1
 }
 ```
+
+- `device_count`：当前账号名下已注册的受控主机（`role == "host"`）数量，与默认 `GET /api/v1/devices` 返回的 `devices` 数组长度严格一致。
+- `controller_count`：当前账号名下已注册的纯主控端节点（`role == "controller"`）数量，与 `controller_endpoint_ids` 长度一致（旧版客户端自动忽略该扩展字段）。
 
 ---
 
 ### 4.6 `POST /api/v1/devices/register`（需要 Bearer 鉴权）
 
-将本机设备绑定或刷新到当前登录账号（按 `(user_id, endpoint_id)` 幂等 Upsert，同时刷新 `last_seen_at`）。
+将本机受控主机或移动端主控节点绑定/刷新到当前登录账号（按 `(user_id, endpoint_id)` 幂等 Upsert，同时刷新 `last_seen_at` 与 `role`）。
 
-**请求体**：
+**桌面受控端请求体示例**：
 
 ```json
 {
   "endpoint_id": "7rutqynuzu65fcdgoerbt4uoh3p62wuto2mp56x3uvhitqzssxga",
   "name": "主力工作站",
   "os": "windows",
+  "role": "host",
   "favorite": true,
   "wol_mac": "AA:BB:CC:DD:EE:FF",
   "wol_broadcast": "192.168.1.255",
@@ -188,11 +205,27 @@
 }
 ```
 
-- `os`：枚举 `"windows"` | `"macos"` | `"linux"`。
+**移动端主控端请求体示例**：
+
+```json
+{
+  "endpoint_id": "m9x2qynuzu65fcdgoerbt4uoh3p62wuto2mp56x3uvhitqzssxgb",
+  "name": "Pixel 8 Pro",
+  "os": "android",
+  "role": "controller",
+  "relay_url": "https://relay.example.com",
+  "direct_addrs": []
+}
+```
+
+- `os`：全小写枚举 `"windows"` | `"macos"` | `"linux"` | `"android"` | `"ios"`。
+- `role`：可选，全小写枚举 `"host"` | `"controller"`。
+  - 省略 `role` 时：桌面系统（`windows` / `macos` / `linux`）默认推导为 `"host"`；移动系统（`android` / `ios`）默认推导为 `"controller"`。
+  - **防污染校验**：当 `os` 为 `"android"` 或 `"ios"` 时，若显式传入 `role = "host"`，服务端直接拒绝并返回 `400 invalid_input`；桌面系统可按需显式传 `"controller"`（纯控制端模式）。
 - `favorite`、`wol_mac`、`wol_broadcast`、`relay_url`：可选；`wol_mac` 自动规范化为大写冒号格式。
 - `direct_addrs`：可选（默认 `[]`），每项须为合法 `SocketAddr`（`ip:port`），最多 32 条。
 
-**响应（`200 OK`）**：单条 `DeviceView`（字段见 4.8）。
+**响应（`200 OK`）**：单条 `DeviceView`（含 `role` 与 `online: true`，字段见 4.8）。
 
 ---
 
@@ -216,9 +249,15 @@
 
 ### 4.8 `GET /api/v1/devices`（需要 Bearer 鉴权）
 
-获取当前账号全部设备列表，按 `favorite DESC, last_seen_at DESC, LOWER(name) ASC` 排序。
+获取当前账号名下设备目录与同账号主控端免密节点列表，按 `favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC` 稳定排序。
 
-**响应（`200 OK`）**：
+**查询参数**：
+
+| 参数名 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `include_controllers` | `bool`（`true` / `false`） | `false` | 默认 `false` 时，`devices` 数组**仅返回 `role == "host"` 的受控桌面主机**（确保未升级的旧版 `nndesk-desktop` 绝不会遇到未知 `os: "android"` 或将手机写入本地可远控设备簿，同时让手机端拉取「我的电脑」列表天然干净）；传 `?include_controllers=true` 时，`devices` 返回包含 `host` 与 `controller` 在内的全部设备 |
+
+**默认响应（`200 OK`，`GET /api/v1/devices`）**：
 
 ```json
 {
@@ -227,6 +266,7 @@
       "endpoint_id": "7rutqynuzu65fcdgoerbt4uoh3p62wuto2mp56x3uvhitqzssxga",
       "name": "主力工作站",
       "os": "windows",
+      "role": "host",
       "favorite": true,
       "wol_mac": "AA:BB:CC:DD:EE:FF",
       "wol_broadcast": "192.168.1.255",
@@ -235,11 +275,16 @@
       "last_seen_at": "2026-12-02T11:30:00+00:00",
       "online": true
     }
+  ],
+  "controller_endpoint_ids": [
+    "m9x2qynuzu65fcdgoerbt4uoh3p62wuto2mp56x3uvhitqzssxgb"
   ]
 }
 ```
 
-- `online`：服务端按 `now - last_seen_at <= heartbeat_ttl` 实时计算，客户端可直接展示在线/离线状态。
+- `devices[*].role`：`"host"` | `"controller"`。
+- `devices[*].online`：服务端按 `now - last_seen_at <= heartbeat_ttl` 实时计算，客户端可直接展示在线/离线状态。
+- `controller_endpoint_ids`：始终返回当前登录账号下所有已注册 `role == "controller"` 节点的 `endpoint_id` 列表（不受 `online` 心跳超时影响，移动端唤醒即可秒连免 PIN；仅在该节点调用 `DELETE /api/v1/devices/{endpoint_id}` 解绑后立即移除）。旧版 JSON 客户端自动忽略该顶层未知字段，新版桌面受控端可将其与 `devices[*].endpoint_id` 合并注入 `AccessPolicy.trusted_peers`。
 
 ---
 
@@ -263,7 +308,7 @@
 
 ### 4.10 `DELETE /api/v1/devices/{endpoint_id}`（需要 Bearer 鉴权）
 
-从当前账号解绑并删除指定设备；跨账号设备严格返回 `404`。
+从当前账号解绑并删除指定设备（同时支持 `host` 受控主机与 `controller` 移动端主控节点）；跨账号或不存在设备严格返回 `404`。移动端退出登录或用户在管理端移除丢失手机时调用本接口，被移除的 `endpoint_id` 会立即从 `controller_endpoint_ids` 中消失，阻断其后续同账号免 PIN 接入。
 
 **响应（`200 OK`）**：
 
@@ -288,4 +333,4 @@ curl.exe -s -X POST http://127.0.0.1:21116/api/v1/auth/register `
   -d '{"username":"demo","password":"DemoPassword!123"}'
 ```
 
-> 本接口文档中全部 10 个端点、防爆破锁定、TTL 在线翻转、跨账号 404 隔离以及内置 Iroh Relay 端到端转发均已由 `tests/auth_and_devices.rs` 与 `tests/embedded_relay_e2e.rs` 实测覆盖。
+> 本接口文档中全部 10 个端点、SQLite `v1 -> v2` 平滑迁移、移动端 `controller` 默认隔离与 `controller_endpoint_ids` 白名单、防爆破锁定、TTL 在线翻转、跨账号 404 隔离、注销 `DELETE` 吊销闭环以及内置 Iroh Relay 端到端转发均已由 `tests/auth_and_devices.rs` 与 `tests/embedded_relay_e2e.rs` 实测覆盖。

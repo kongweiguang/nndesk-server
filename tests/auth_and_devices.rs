@@ -436,3 +436,8 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
     server.shutdown().await?;
     Ok(())
 }
+
+/// 拆分移动端 `controller` 向后兼容隔离、`controller_endpoint_ids` 免密白名单、
+/// 注销 `DELETE` 吊销闭环与 SQLite `v1 -> v2` 旧库无损迁移回归测试（控制单文件行数 <= 500）。
+#[path = "support/mobile_and_migration.rs"]
+mod mobile_and_migration;

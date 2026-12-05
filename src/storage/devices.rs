@@ -3,13 +3,22 @@
 //! @author kongweiguang
 
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
-    domain::{DeviceOs, DeviceRecord},
+    domain::{DeviceOs, DeviceRecord, DeviceRole, resolve_device_role},
     error::ServerError,
     storage::{SqliteStore, map_sqlite_err, parse_rfc3339},
 };
+
+/// 账号名下按设备角色分类的统计视图。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UserDeviceCounts {
+    /// 可被远控的桌面主机（`role == 'host'`）数量。
+    pub host_count: u64,
+    /// 纯主控端节点（`role == 'controller'`）数量。
+    pub controller_count: u64,
+}
 
 /// 注册或刷新设备归属记录所需的输入参数。
 #[derive(Clone, Debug)]
@@ -18,6 +27,7 @@ pub struct RegisterDeviceInput {
     pub endpoint_id: String,
     pub name: String,
     pub os: DeviceOs,
+    pub role: DeviceRole,
     pub favorite: Option<bool>,
     pub wol_mac: Option<String>,
     pub wol_broadcast: Option<String>,
@@ -46,15 +56,20 @@ pub struct PatchDeviceInput {
 }
 
 impl SqliteStore {
-    /// 绑定或更新当前账号下的设备记录（Upsert），并同步刷新最后在线时间与寻址地址。
+    /// 绑定或更新当前账号下的设备记录（Upsert），并同步刷新最后在线时间、角色与寻址地址。
+    ///
+    /// 设计约束：在持久化入口再次执行 `resolve_device_role` 领域不变量核验，
+    /// 确保任何调用路径都无法将移动端 OS 伪造写入为 `role = 'host'`。
     pub async fn upsert_device(
         &self,
         input: RegisterDeviceInput,
     ) -> Result<DeviceRecord, ServerError> {
+        let checked_role = resolve_device_role(input.os, Some(input.role))?;
         let addrs_json = serde_json::to_string(&input.direct_addrs)
             .map_err(|err| ServerError::Internal(format!("序列化直连地址列表失败：{err}")))?;
         let now_str = input.now.to_rfc3339();
         let os_str = input.os.as_str().to_owned();
+        let role_str = checked_role.as_str().to_owned();
         let fav_int = input.favorite.map(i64::from);
 
         self.with_conn(move |conn| {
@@ -63,13 +78,14 @@ impl SqliteStore {
                 .map_err(map_sqlite_err)?;
             tx.execute(
                 "INSERT INTO devices (
-                    user_id, endpoint_id, name, os, favorite, wol_mac, wol_broadcast,
+                    user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
                     relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, COALESCE(?5, 0), ?6, ?7, ?8, ?9, ?10, ?10, ?10)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 0), ?7, ?8, ?9, ?10, ?11, ?11, ?11)
                  ON CONFLICT(user_id, endpoint_id) DO UPDATE SET
                     name = excluded.name,
                     os = excluded.os,
-                    favorite = COALESCE(?5, devices.favorite),
+                    role = excluded.role,
+                    favorite = COALESCE(?6, devices.favorite),
                     wol_mac = COALESCE(excluded.wol_mac, devices.wol_mac),
                     wol_broadcast = COALESCE(excluded.wol_broadcast, devices.wol_broadcast),
                     relay_url = excluded.relay_url,
@@ -81,6 +97,7 @@ impl SqliteStore {
                     input.endpoint_id,
                     input.name,
                     os_str,
+                    role_str,
                     fav_int,
                     input.wol_mac,
                     input.wol_broadcast,
@@ -153,7 +170,7 @@ impl SqliteStore {
         .await
     }
 
-    /// 列出指定账号名下的全部设备，按收藏优先、最近活跃倒序、名称升序稳定排序。
+    /// 列出指定账号名下的全部设备（含 `Host` 与 `Controller`），按收藏优先、最近活跃倒序、名称与 ID 稳定排序。
     pub async fn list_devices_for_user(
         &self,
         user_id: String,
@@ -161,11 +178,11 @@ impl SqliteStore {
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT user_id, endpoint_id, name, os, favorite, wol_mac, wol_broadcast,
+                    "SELECT user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
                             relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
                      FROM devices
                      WHERE user_id = ?1
-                     ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC",
+                     ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC",
                 )
                 .map_err(map_sqlite_err)?;
             let rows = stmt
@@ -257,6 +274,28 @@ impl SqliteStore {
     }
 }
 
+/// 统计指定账号名下 `host` 与 `controller` 两类设备的数量（单条聚合查询避免多次往返）。
+pub(super) fn query_user_device_counts(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<UserDeviceCounts, ServerError> {
+    let (hosts, controllers): (i64, i64) = conn
+        .query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN role = 'host' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN role = 'controller' THEN 1 ELSE 0 END), 0)
+             FROM devices
+             WHERE user_id = ?1",
+            params![user_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(UserDeviceCounts {
+        host_count: hosts.max(0) as u64,
+        controller_count: controllers.max(0) as u64,
+    })
+}
+
 /// 在事务内按 `(user_id, endpoint_id)` 复合主键读取单条设备记录。
 fn query_device_in_tx(
     tx: &Transaction<'_>,
@@ -264,7 +303,7 @@ fn query_device_in_tx(
     endpoint_id: &str,
 ) -> Result<Option<DeviceRecord>, ServerError> {
     tx.query_row(
-        "SELECT user_id, endpoint_id, name, os, favorite, wol_mac, wol_broadcast,
+        "SELECT user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
                 relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
          FROM devices
          WHERE user_id = ?1 AND endpoint_id = ?2",
@@ -282,17 +321,19 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
     let endpoint_id: String = row.get(1)?;
     let name: String = row.get(2)?;
     let os_raw: String = row.get(3)?;
-    let favorite: i64 = row.get(4)?;
-    let wol_mac: Option<String> = row.get(5)?;
-    let wol_broadcast: Option<String> = row.get(6)?;
-    let relay_url: Option<String> = row.get(7)?;
-    let direct_addrs_json: String = row.get(8)?;
-    let last_seen_raw: String = row.get(9)?;
-    let created_raw: String = row.get(10)?;
-    let updated_raw: String = row.get(11)?;
+    let role_raw: String = row.get(4)?;
+    let favorite: i64 = row.get(5)?;
+    let wol_mac: Option<String> = row.get(6)?;
+    let wol_broadcast: Option<String> = row.get(7)?;
+    let relay_url: Option<String> = row.get(8)?;
+    let direct_addrs_json: String = row.get(9)?;
+    let last_seen_raw: String = row.get(10)?;
+    let created_raw: String = row.get(11)?;
+    let updated_raw: String = row.get(12)?;
 
     let parsed = (|| -> Result<DeviceRecord, ServerError> {
         let os = DeviceOs::parse(&os_raw)?;
+        let role = DeviceRole::parse(&role_raw)?;
         let direct_addrs: Vec<String> = serde_json::from_str(&direct_addrs_json)
             .map_err(|err| ServerError::Storage(format!("解析设备直连地址 JSON 失败：{err}")))?;
         Ok(DeviceRecord {
@@ -300,6 +341,7 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
             endpoint_id,
             name,
             os,
+            role,
             favorite: favorite != 0,
             wol_mac,
             wol_broadcast,
