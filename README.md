@@ -10,7 +10,8 @@
     <a href="#配置说明">配置说明</a> ·
     <a href="#https-反向代理部署">生产部署</a> ·
     <a href="docs/api.md">API 文档</a> ·
-    <a href="https://github.com/kongweiguang/nndesk">nnDesk 客户端</a>
+    <a href="https://github.com/kongweiguang/nndesk">nnDesk 桌面端</a> ·
+    <a href="https://github.com/kongweiguang/nndesk-mobile">nnDesk Mobile</a>
   </p>
 </div>
 
@@ -145,7 +146,7 @@ server {
 
 </details>
 
-启动服务端时配置 `--public-relay-url https://relay.example.com`，在 [**nnDesk**](https://github.com/kongweiguang/nndesk) 客户端填写 `https://api.example.com` 即可完成登录、设备同步与私有中继接入。
+启动服务端时配置 `--public-relay-url https://relay.example.com`，在 [**nnDesk**](https://github.com/kongweiguang/nndesk) 桌面端或 [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) 移动端填写 `https://api.example.com` 即可完成登录、设备同步与私有中继接入。
 
 ## 开发与验证
 
@@ -157,4 +158,4 @@ cargo test --locked -- --nocapture
 
 ## 开源协议
 
-nnDesk Server 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE) 与客户端仓库 [nnDesk](https://github.com/kongweiguang/nndesk)。
+nnDesk Server 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、桌面端 [nnDesk](https://github.com/kongweiguang/nndesk) 与移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)。
