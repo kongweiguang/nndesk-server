@@ -2,38 +2,42 @@
 
 <div align="center">
   <h1>nnDesk Server</h1>
-  <p><strong><a href="https://github.com/kongweiguang/nndesk">nnDesk</a> 官方自托管单二进制服务端</strong></p>
-  <p>零外置数据库 · 多端账号设备簿 · 内置 Iroh 1.5 加密中继与 UDP QAD 打洞辅助</p>
+  <p><strong>Official Self-Hosted Single-Binary Server for <a href="https://github.com/kongweiguang/nndesk">nnDesk</a></strong></p>
+  <p>Zero external databases · Multi-device account directory · Embedded Iroh 1.5 encrypted relay &amp; UDP QAD NAT traversal</p>
+  <p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
   <p>
-    <a href="#核心能力">核心能力</a> ·
-    <a href="#快速启动">快速启动</a> ·
-    <a href="#配置说明">配置说明</a> ·
-    <a href="#https-反向代理部署">生产部署</a> ·
-    <a href="docs/api.md">API 文档</a> ·
-    <a href="https://github.com/kongweiguang/nndesk">nnDesk 桌面端</a> ·
-    <a href="https://github.com/kongweiguang/nndesk-mobile">nnDesk Mobile</a>
+    <a href="#core-capabilities">Core Capabilities</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#configuration">Configuration</a> ·
+    <a href="#https-reverse-proxy-deployment">Production Deployment</a> ·
+    <a href="#ecosystem">Ecosystem</a> ·
+    <a href="docs/api.md">API Docs</a>
   </p>
 </div>
 
-**nnDesk Server**（`nndesk-server`）是开源远程桌面软件 [**nnDesk**](https://github.com/kongweiguang/nndesk) 的可选自建服务端。编译后仅一个可执行文件，内置 SQLite 与 `iroh-relay`，无需额外部署数据库或独立中继，即可在自有服务器或内网主机上提供账号管理、设备目录同步与私有加密中继。
+**nnDesk Server** (`nndesk-server`) is the optional self-hosted companion server for the open-source remote desktop application [**nnDesk**](https://github.com/kongweiguang/nndesk). It compiles into a single self-contained binary with bundled **SQLite** and an embedded **`iroh-relay`** — no external database or separate relay daemon required — giving you account management, multi-device directory syncing across desktop and mobile, and a private encrypted relay on your own server or LAN host.
 
-## 核心能力
+## Core Capabilities
 
-- **账号与安全认证**：Argon2id v19 密码哈希、随机 32 字节 Bearer Token（仅落盘 BLAKE3 摘要）、`(username, ip)` 登录防爆破退避，支持 `open / closed / invite` 三种注册模式。
-- **多端设备簿与在线心跳**：内置 SQLite（bundled WAL + 外键 + 自动迁移）持久化设备目录，基于 `heartbeat_ttl` 判定在线状态并严格隔离跨账号访问。
-- **内置 Iroh 1.5 中继与 UDP QAD 打洞**：同时提供 HTTP/WebSocket `/relay`（`:3340`）与 QUIC/UDP 地址发现（`UDP :7842`），协助跨 NAT 客户端完成 P2P 打洞，打不通时自动加密中继兜底；支持自动签发并持久化裸 IP 证书，客户端按证书固定校验。
-- **端到端零信任边界**：远程桌面的画面、音频、键鼠与文件全程由客户端通过 Iroh QUIC（TLS 1.3）端到端加密，服务端与中继层**无法解密**任何内容。
+- **Account Auth &amp; Hardened Security**: `Argon2id v19` password hashing, random 32-byte `nnds_` Bearer tokens (stored on disk only as `BLAKE3` digests), `(username, ip)` login brute-force backoff, and `open / closed / invite` registration modes.
+- **Multi-Device Directory &amp; Mobile Controller Trust**: Bundled SQLite (WAL + foreign keys + automatic schema v2 migrations) persists desktop hosts (`role = "host"`) and mobile controllers (`role = "controller"` for `android` / `ios`). Tracks online status via `heartbeat_ttl`, enforces strict cross-account isolation, distributes `controller_endpoint_ids` for same-account passwordless trust across `nnDesk` and `nnDesk Mobile`, and protects real hostnames from being overwritten by placeholder or short-hash names.
+- **Embedded Iroh 1.5 Relay &amp; UDP QAD NAT Traversal**: Serves both HTTP/WebSocket `/relay` (default TCP `:3340`) and QUIC/UDP Address Discovery (`UDP :7842`) to help peers behind NAT complete P2P hole-punching, falling back to private encrypted relaying when needed. Automatically generates and persists TLS certificates for bare-IP deployments with PEM certificate pinning.
+- **End-to-End Zero-Trust Boundary**: All remote desktop video, audio, input, terminal, and file traffic flows directly between clients over Iroh QUIC (TLS 1.3) end-to-end encryption — the server and relay layer **can never decrypt** session payloads.
 
-> 客户端只需填入服务端地址，即可通过 `GET /api/v1/health` 自动发现中继地址、`relay_quic_port` 与固定证书。完整接口契约见 [docs/api.md](docs/api.md)。
+> Clients only need the server URL: `GET /api/v1/health` automatically advertises `relay_url`, `relay_quic_port`, and the pinned `relay_quic_cert_pem`. See [docs/api.md](docs/api.md) for the complete HTTP/JSON API contract.
 
 > [!IMPORTANT]
-> **防火墙要求**：公网部署时，除 HTTP API（默认 TCP `21116`）与 Relay（默认 TCP `3340`）外，**必须放行 UDP `7842`**（或自定义的 `--relay-quic-bind` 端口），否则跨网客户端无法完成 QAD 打洞探测，只能退化为纯中继转发。
+> **Firewall Requirement**: For public internet deployments, in addition to the HTTP API (default TCP `21116`) and Relay (default TCP `3340`), you **must open UDP `7842`** (or your custom `--relay-quic-bind` port). Otherwise remote clients cannot run QAD hole-punching probes and will fall back to relayed traffic.
 
-## 快速启动
+## Quick Start
 
-### 1. 编译发布二进制
+### Option 1: Download Prebuilt Binary
 
-安装仓库锁定的 Rust 工具链（见 [rust-toolchain.toml](rust-toolchain.toml)，Edition `2024` / MSRV `1.98`）：
+Download prebuilt release archives for **Linux (`x86_64`)**, **macOS (`aarch64`)**, and **Windows (`x86_64`)** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk-server/releases).
+
+### Option 2: Build from Source
+
+Install the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) (Edition `2024` / MSRV `1.98`):
 
 ```bash
 git clone https://github.com/kongweiguang/nndesk-server.git
@@ -41,25 +45,25 @@ cd nndesk-server
 cargo build --release
 ```
 
-产物位于 `target/release/nndesk-server`（Windows 为 `target\release\nndesk-server.exe`）。
+The binary is built at `target/release/nndesk-server` (`target\release\nndesk-server.exe` on Windows).
 
-### 2. 一键启动
+### Launch the Server
 
-```powershell
-# 邀请码注册 + 内置 Iroh Relay（HTTP :21116 / Relay TCP :3340 / QAD UDP :7842）
-./target/release/nndesk-server `
-  --bind 0.0.0.0:21116 `
-  --relay-bind 0.0.0.0:3340 `
-  --relay-quic-bind 0.0.0.0:7842 `
-  --public-relay-url https://relay.example.com `
-  --data-dir ./data `
-  --registration-mode invite `
+```bash
+# Invite-only registration + embedded Iroh Relay (HTTP :21116 / Relay TCP :3340 / QAD UDP :7842)
+./target/release/nndesk-server \
+  --bind 0.0.0.0:21116 \
+  --relay-bind 0.0.0.0:3340 \
+  --relay-quic-bind 0.0.0.0:7842 \
+  --public-relay-url https://relay.example.com \
+  --data-dir ./data \
+  --registration-mode invite \
   --invite-code "CHANGE-ME-SECRET"
 ```
 
-## 配置说明
+## Configuration
 
-支持通过 `--config ./nndesk-server.toml` 加载配置文件，优先级为：**命令行参数 > `NNDESK_SERVER_*` 环境变量 > TOML 文件 > 默认值**。
+Load a TOML config file with `--config ./nndesk-server.toml`. Precedence order: **CLI flags > `NNDESK_SERVER_*` environment variables > TOML file > defaults**.
 
 ```toml
 bind = "0.0.0.0:21116"
@@ -69,7 +73,7 @@ relay_quic_bind = "0.0.0.0:7842"
 public_relay_url = "https://relay.example.com"
 disable_embedded_relay = false
 disable_relay_quic = false
-# 可选：自定义 QAD 证书链与私钥（留空则在 data_dir 自动签发并持久化）
+# Optional: custom QAD TLS cert chain & private key (auto-generated & persisted in data_dir if omitted)
 # relay_tls_cert = "/etc/certs/fullchain.pem"
 # relay_tls_key = "/etc/certs/privkey.pem"
 registration_mode = "invite"
@@ -79,7 +83,7 @@ session_ttl_secs = 2592000
 ```
 
 <details>
-<summary>查看全部支持的环境变量（<code>NNDESK_SERVER_*</code>）</summary>
+<summary>View all supported environment variables (<code>NNDESK_SERVER_*</code>)</summary>
 
 - `NNDESK_SERVER_CONFIG`
 - `NNDESK_SERVER_BIND`
@@ -98,11 +102,11 @@ session_ttl_secs = 2592000
 
 </details>
 
-## HTTPS 反向代理部署
+## HTTPS Reverse Proxy Deployment
 
-服务端默认以纯 HTTP 监听 API（`:21116`）与内置中继（`:3340`），公网推荐前置 Caddy 或 Nginx 统一终止 TLS：
+The server listens over plain HTTP for the API (`:21116`) and embedded relay (`:3340`). For public deployments, place Caddy or Nginx in front to terminate TLS:
 
-### Caddy（自动签发 HTTPS 证书）
+### Caddy (Automatic HTTPS)
 
 ```caddyfile
 api.example.com {
@@ -115,7 +119,7 @@ relay.example.com {
 ```
 
 <details>
-<summary>查看 Nginx 反向代理示例（需为 <code>/relay</code> 开启 WebSocket 升级）</summary>
+<summary>View Nginx reverse proxy example (WebSocket upgrade required for <code>/relay</code>)</summary>
 
 ```nginx
 server {
@@ -146,9 +150,9 @@ server {
 
 </details>
 
-启动服务端时配置 `--public-relay-url https://relay.example.com`，在 [**nnDesk**](https://github.com/kongweiguang/nndesk) 桌面端或 [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) 移动端填写 `https://api.example.com` 即可完成登录、设备同步与私有中继接入。
+Start the server with `--public-relay-url https://relay.example.com`, then enter `https://api.example.com` in [**nnDesk**](https://github.com/kongweiguang/nndesk) or [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) to enable account login, multi-device syncing, and your private relay.
 
-## 开发与验证
+## Development &amp; Verification
 
 ```bash
 cargo fmt --all -- --check
@@ -156,6 +160,14 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked -- --nocapture
 ```
 
-## 开源协议
+## Ecosystem
 
-nnDesk Server 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、桌面端 [nnDesk](https://github.com/kongweiguang/nndesk) 与移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)。
+| Repository | Description |
+| --- | --- |
+| [**kongweiguang/nndesk**](https://github.com/kongweiguang/nndesk) | Desktop client (controller + host) and headless service `nndesk-host` (Windows / macOS / Linux) |
+| [**kongweiguang/nndesk-mobile**](https://github.com/kongweiguang/nndesk-mobile) | Official native mobile controller client for Android (Jetpack Compose) &amp; iOS / iPadOS (SwiftUI) |
+| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | Single-binary self-hosted server with SQLite account/device sync, embedded Iroh 1.5 relay &amp; UDP QAD |
+
+## License
+
+nnDesk Server is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE), [nnDesk](https://github.com/kongweiguang/nndesk), and [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile).
