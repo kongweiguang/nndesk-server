@@ -11,6 +11,10 @@ on:
         description: "Release tag to build and publish (e.g. v0.1.0)"
         required: true
         type: string
+      release_notes:
+        description: "Optional extra Markdown release notes"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -133,6 +137,28 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          # 发布说明需要按上一个发布 tag 计算提交区间，必须拉取完整历史与 tags。
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify and generate release notes
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          python3 scripts/test-generate-release-notes.py
+          python3 scripts/generate-release-notes.py \
+            --tag "$TAG" \
+            --extra-notes "$EXTRA_NOTES" \
+            --out release-notes.md
+          cat release-notes.md
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -142,7 +168,9 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
+          set -euo pipefail
           cd release-assets
+          rm -f SHA256SUMS.txt
           LC_ALL=C sha256sum $(ls -1 | LC_ALL=C sort) > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -150,13 +178,24 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          set -euo pipefail
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+            EXISTING_BODY="$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq '.body')"
+            if [[ -n "${EXTRA_NOTES// /}" || -z "${EXISTING_BODY//[[:space:]]/}" || "$EXISTING_BODY" =~ ^\*\*Full\ Changelog\*\*: ]]; then
+              gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file release-notes.md
+            fi
           else
-            gh release create "$TAG" release-assets/* \
-              --repo "${{ github.repository }}" \
-              --title "nnDesk Server ${TAG}" \
-              --generate-notes
+            RELEASE_ARGS=(
+              --repo "${{ github.repository }}"
+              --title "nnDesk Server ${TAG}"
+              --notes-file release-notes.md
+            )
+            if [[ "$TAG" == *-* ]]; then
+              RELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* "${RELEASE_ARGS[@]}"
           fi
