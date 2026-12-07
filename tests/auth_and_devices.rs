@@ -416,6 +416,31 @@ async fn device_lifecycle_online_ttl_and_cross_account_isolation()
     assert_eq!(patched["favorite"], false);
     assert!(patched["wol_mac"].is_null());
 
+    // 占位名（如旧版默认名或截断哈希短码）严禁通过 PATCH 或重新注册覆盖已有的真实设备名。
+    let patch_placeholder: Value = client
+        .patch(format!("{base}/api/v1/devices/{ep_a}"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "16552b…2ae7" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(patch_placeholder["name"], "书房工作站");
+
+    let reg_placeholder: Value = client
+        .post(format!("{base}/api/v1/devices/register"))
+        .bearer_auth(&token_a)
+        .json(&json!({
+            "endpoint_id": ep_a,
+            "name": "NNDesk-Host",
+            "os": "windows"
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(reg_placeholder["name"], "书房工作站");
+
     // 账号本人 DELETE 解绑后列表为空。
     let del_ok = client
         .delete(format!("{base}/api/v1/devices/{ep_a}"))

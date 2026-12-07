@@ -76,6 +76,16 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
+            let effective_name = match query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
+            {
+                Some(existing)
+                    if is_placeholder_device_name(&input.name)
+                        && !is_placeholder_device_name(&existing.name) =>
+                {
+                    existing.name
+                }
+                _ => input.name.clone(),
+            };
             tx.execute(
                 "INSERT INTO devices (
                     user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
@@ -95,7 +105,7 @@ impl SqliteStore {
                 params![
                     input.user_id,
                     input.endpoint_id,
-                    input.name,
+                    effective_name,
                     os_str,
                     role_str,
                     fav_int,
@@ -215,7 +225,9 @@ impl SqliteStore {
                     "未找到当前账号下的设备 {endpoint_id}"
                 )));
             };
-            if let Some(name) = patch.name {
+            if let Some(name) = patch.name
+                && !(is_placeholder_device_name(&name) && !is_placeholder_device_name(&device.name))
+            {
                 device.name = name;
             }
             if let Some(favorite) = patch.favorite {
@@ -353,4 +365,51 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
         })
     })();
     Ok(parsed)
+}
+
+/// 判断服务端收到的设备名是否为默认占位名、截断哈希短码或裸 UUID/长 hex ID，
+/// 用于保护云端已有的真实设备名不被旧客户端或裸 ID 收藏的占位名倒退覆盖。
+fn is_placeholder_device_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NNDesk-Host")
+        || trimmed.eq_ignore_ascii_case("nnDesk")
+        || matches!(
+            trimmed,
+            "Windows 设备" | "macOS 设备" | "Linux 设备" | "未命名设备"
+        )
+    {
+        return true;
+    }
+    let split_short = trimmed
+        .split_once('…')
+        .or_else(|| trimmed.split_once("..."));
+    if let Some((head, tail)) = split_short
+        && !head.is_empty()
+        && !tail.is_empty()
+        && head.chars().count() <= 16
+        && tail.chars().count() <= 8
+        && head.chars().all(|c| c.is_ascii_alphanumeric())
+        && tail.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if trimmed.len() == 36 {
+        let bytes = trimmed.as_bytes();
+        if bytes[8] == b'-'
+            && bytes[13] == b'-'
+            && bytes[18] == b'-'
+            && bytes[23] == b'-'
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
 }
