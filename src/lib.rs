@@ -285,10 +285,16 @@ fn spawn_maintenance_task(
                     }
                 }
                 _ = cert_tick.tick() => {
-                    if let Some(rotator) = &qad_rotator
-                        && let Err(err) = rotator.check_and_rotate_at(Utc::now())
-                    {
-                        warn!(error = %err, "后台巡检并热轮换 QUIC QAD 证书失败");
+                    if let Some(rotator) = qad_rotator.clone() {
+                        match tokio::task::spawn_blocking(move || rotator.check_and_rotate_at(Utc::now())).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                warn!(error = %err, "后台巡检并热轮换 QUIC QAD 证书失败");
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "后台 QAD 证书轮换阻塞任务异常退出");
+                            }
+                        }
                     }
                 }
             }

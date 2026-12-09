@@ -11,14 +11,14 @@
 //!
 //! @author kongweiguang
 
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
     extract::{Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
-        header::{CONNECTION, HOST, UPGRADE},
+        header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE},
     },
     response::Response,
 };
@@ -47,9 +47,15 @@ pub fn map_relay_upstream_path(incoming_path: &str, query: Option<&str>) -> Stri
         "/relay/generate_204" | "/generate_204" => "/generate_204".to_owned(),
         other => {
             if let Some(rest) = other.strip_prefix("/relay/") {
-                format!("/{rest}")
+                let normalized = rest.trim_start_matches('/');
+                if normalized.is_empty() {
+                    "/relay".to_owned()
+                } else {
+                    format!("/{normalized}")
+                }
             } else {
-                other.to_owned()
+                let normalized = other.trim_start_matches('/');
+                format!("/{normalized}")
             }
         }
     };
@@ -70,12 +76,20 @@ pub fn sanitize_relay_proxy_headers(
     client_ip: &str,
     keep_upgrade_headers: bool,
 ) -> HeaderMap {
+    let conn_tokens = collect_connection_header_tokens(incoming);
     let mut sanitized = HeaderMap::new();
     for (name, value) in incoming {
         if *name == HOST || is_forwarded_client_ip_header(name) {
             continue;
         }
-        if !keep_upgrade_headers && is_hop_by_hop_header(name) {
+        if keep_upgrade_headers {
+            // Upgrade 转发发送空请求体，剥离 Content-Length / Transfer-Encoding 防 HTTP/1.1 帧错位。
+            if *name == CONTENT_LENGTH || *name == TRANSFER_ENCODING {
+                continue;
+            }
+        } else if is_hop_by_hop_header(name)
+            || conn_tokens.contains(&name.as_str().to_ascii_lowercase())
+        {
             continue;
         }
         sanitized.append(name.clone(), value.clone());
@@ -260,9 +274,12 @@ async fn collect_upstream_http_response(
         .map_err(|err| ServerError::Relay(format!("读取内置中继响应体失败：{err}")))?
         .to_bytes();
 
+    let resp_conn_tokens = collect_connection_header_tokens(&headers);
     let mut builder = Response::builder().status(status);
     for (name, value) in &headers {
-        if is_hop_by_hop_header(name) {
+        if is_hop_by_hop_header(name)
+            || resp_conn_tokens.contains(&name.as_str().to_ascii_lowercase())
+        {
             continue;
         }
         builder = builder.header(name, value);
@@ -277,6 +294,22 @@ fn is_forwarded_client_ip_header(name: &HeaderName) -> bool {
     name.as_str().eq_ignore_ascii_case("x-forwarded-for")
         || name.as_str().eq_ignore_ascii_case("x-real-ip")
         || name.as_str().eq_ignore_ascii_case("forwarded")
+}
+
+/// 收集 RFC 9110 §7.6.1 `Connection` 头中额外声明的逐跳头名（小写归一化）。
+fn collect_connection_header_tokens(headers: &HeaderMap) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    for val in headers.get_all(CONNECTION) {
+        if let Ok(raw) = val.to_str() {
+            for item in raw.split(',') {
+                let lower = item.trim().to_ascii_lowercase();
+                if !lower.is_empty() {
+                    tokens.insert(lower);
+                }
+            }
+        }
+    }
+    tokens
 }
 
 /// 判断请求/响应头是否属于非升级场景应剥离的逐跳（hop-by-hop）头。

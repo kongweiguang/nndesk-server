@@ -137,7 +137,8 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
     }
 }
 
-/// 按资源易变程度返回 `Cache-Control`：入口 HTML、Service Worker 与清单采用 `no-cache`，其余静态资源允许短时缓存。
+/// 按资源易变程度返回 `Cache-Control`：无文件名哈希的入口 HTML、JS/CSS/WASM、Service Worker 与清单统一走
+/// `no-cache`（配合 ETag 304 零字节协商），彻底消除升级部署后 JS 与 WASM 版本错配窗口。
 pub fn cache_control_for_path(path: &Path) -> &'static str {
     let file_name = path
         .file_name()
@@ -154,7 +155,7 @@ pub fn cache_control_for_path(path: &Path) -> &'static str {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
-        Some("html" | "htm" | "webmanifest") => "no-cache",
+        Some("html" | "htm" | "webmanifest" | "js" | "mjs" | "css" | "wasm") => "no-cache",
         _ => "public, max-age=3600",
     }
 }
@@ -207,7 +208,6 @@ async fn serve_relative_asset(
     let mime = content_type_for_path(&canonical_target);
     let cache = cache_control_for_path(&canonical_target);
     let is_html = is_html_path(&canonical_target);
-    let content_len = meta.len();
     let etag = compute_file_etag(&meta);
 
     if let Some(etag_str) = etag.as_deref()
@@ -235,13 +235,14 @@ async fn serve_relative_asset(
             .map_err(|err| ServerError::Internal(format!("构造 304 响应失败：{err}")));
     }
 
-    let body = if head_only {
-        Body::empty()
+    let (body, content_len) = if head_only {
+        (Body::empty(), meta.len())
     } else {
         let bytes = tokio::fs::read(&canonical_target)
             .await
             .map_err(|err| ServerError::Internal(format!("读取静态资源失败：{err}")))?;
-        Body::from(bytes)
+        let actual_len = bytes.len() as u64;
+        (Body::from(bytes), actual_len)
     };
 
     let mut builder = Response::builder()

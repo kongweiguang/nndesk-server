@@ -13,9 +13,10 @@
 use std::{
     collections::BTreeSet,
     fs,
+    io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
@@ -96,6 +97,7 @@ struct AutoRenewalSpec {
 pub(crate) struct QadCertRotator {
     snapshot: Arc<RwLock<QadCertSnapshot>>,
     health_cert_pem: Arc<RwLock<Option<String>>>,
+    rotate_lock: Arc<Mutex<()>>,
     auto_spec: Option<AutoRenewalSpec>,
 }
 
@@ -124,6 +126,10 @@ impl QadCertRotator {
         let Some(spec) = &self.auto_spec else {
             return Ok(false);
         };
+        let _rotate_guard = self
+            .rotate_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let needs_rotate = {
             let guard = self
                 .snapshot
@@ -246,6 +252,7 @@ pub(crate) fn load_or_generate_qad_tls_at(
         rotator: QadCertRotator {
             snapshot,
             health_cert_pem,
+            rotate_lock: Arc::new(Mutex::new(())),
             auto_spec,
         },
     })
@@ -493,23 +500,66 @@ fn read_bounded_pem_file(path: &Path, label: &str) -> Result<String, ServerError
     })
 }
 
-/// 将证书/私钥/元数据落盘，在 Unix 平台对私钥设置 `0600` 权限保护。
+/// 将证书/私钥/元数据以临时文件 + `sync_all` + 原子重命名安全落盘；
+/// Unix 平台在创建私钥临时文件瞬间即施加 `0600` 权限，彻底消除先写后 `chmod` 的权限竞态窗口。
 fn write_file_checked(path: &Path, bytes: &[u8], restricted_key: bool) -> Result<(), ServerError> {
     let target = PathBuf::from(path);
-    fs::write(&target, bytes)
-        .map_err(|err| ServerError::Relay(format!("写入 `{}` 失败：{err}", target.display())))?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("qad-file");
+    let tmp_path = target.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if restricted_key {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(&tmp_path).map_err(|err| {
+        ServerError::Relay(format!("创建临时文件 `{}` 失败：{err}", tmp_path.display()))
+    })?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ServerError::Relay(format!(
+            "写入临时文件 `{}` 失败：{err}",
+            tmp_path.display()
+        )));
+    }
+    drop(file);
+
     #[cfg(unix)]
     if restricted_key {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(&target, perms).map_err(|err| {
-            ServerError::Relay(format!(
+        if let Err(err) = fs::set_permissions(&tmp_path, perms) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ServerError::Relay(format!(
                 "设置私钥 `{}` 权限 0600 失败：{err}",
-                target.display()
-            ))
-        })?;
+                tmp_path.display()
+            )));
+        }
     }
     #[cfg(not(unix))]
     let _ = restricted_key;
+
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        // Windows 下若目标已存在，rename 在部分文件系统或锁竞争下可退化重试替换。
+        #[cfg(windows)]
+        {
+            if target.exists() {
+                let _ = fs::remove_file(&target);
+            }
+            if fs::rename(&tmp_path, &target).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ServerError::Relay(format!(
+            "原子替换 `{}` 失败：{err}",
+            target.display()
+        )));
+    }
     Ok(())
 }

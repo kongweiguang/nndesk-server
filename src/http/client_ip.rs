@@ -126,7 +126,7 @@ pub fn derive_same_origin_relay_url(
     let trusted = is_trusted_proxy_peer(peer_ip, trusted_proxies);
 
     let raw_host = if trusted {
-        first_csv_header_token(headers, "x-forwarded-host").or_else(|| {
+        last_csv_header_token(headers, "x-forwarded-host").or_else(|| {
             headers
                 .get(HOST)
                 .and_then(|v| v.to_str().ok())
@@ -141,7 +141,7 @@ pub fn derive_same_origin_relay_url(
 
     let authority = validate_http_authority(raw_host)?;
     let scheme = if trusted {
-        match first_csv_header_token(headers, "x-forwarded-proto")
+        match last_csv_header_token(headers, "x-forwarded-proto")
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
@@ -177,14 +177,22 @@ pub fn is_loopback_url_or_authority(value: &str) -> bool {
         .is_some_and(|ip| ip.to_canonical().is_loopback())
 }
 
-/// 提取请求头中首个逗号分隔的非空片段，用于安全读取单值反代头（如 `X-Forwarded-Proto`）。
-fn first_csv_header_token<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
+/// 提取全部同名请求头中**最右侧**非空逗号分隔片段，与 `X-Forwarded-For` 从右向左语义一致，
+/// 防止追加式反代链路下客户端前置伪造的 `X-Forwarded-Host` / `X-Forwarded-Proto` 胜出。
+fn last_csv_header_token<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut last = None;
+    for header_val in headers.get_all(name) {
+        let Ok(raw) = header_val.to_str() else {
+            continue;
+        };
+        for token in raw.split(',') {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                last = Some(trimmed);
+            }
+        }
+    }
+    last
 }
 
 /// 校验 HTTP `Host` / `X-Forwarded-Host` 仅为合法的 `host[:port]` authority，不含路径、凭据或控制字符。

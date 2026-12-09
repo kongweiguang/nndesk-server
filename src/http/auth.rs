@@ -16,8 +16,15 @@ use crate::{
     security::{constant_time_eq, hash_password, issue_bearer_token, verify_password},
 };
 
-/// 邀请码防爆破专用限流主体键；以下划线开头，不可能与合法用户名（必须以字母或数字开头）冲突。
-const INVITE_RATE_LIMIT_SUBJECT: &str = "__invite__";
+/// 邀请码防爆破专用限流主体键；带独立命名空间前缀，与登录账号键严格物理隔离。
+const INVITE_RATE_LIMIT_SUBJECT: &str = "invite:__invite__";
+/// 非法格式登录用户名共用固定限流桶，既防跨命名空间投毒，也防超长随机用户名放大限流表内存。
+const INVALID_LOGIN_RATE_LIMIT_SUBJECT: &str = "login:__invalid__";
+
+/// 为合法登录用户名构造带命名空间前缀的限流主体键，避免与邀请码等非登录桶发生键碰撞。
+fn login_rate_limit_subject(username: &Username) -> String {
+    format!("login:{}", username.as_str())
+}
 
 /// 账号注册请求载荷。
 #[derive(Debug, Deserialize)]
@@ -145,16 +152,23 @@ pub async fn login(
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<AuthResponse>, ServerError> {
     let now = Utc::now();
-    let username = Username::parse(&payload.username).map_err(|_| {
-        state
-            .rate_limiter
-            .record_failure(payload.username.trim(), &client_ip, now);
-        ServerError::Unauthorized("用户名或密码错误".to_owned())
-    })?;
+    let username = match Username::parse(&payload.username) {
+        Ok(u) => u,
+        Err(_) => {
+            state
+                .rate_limiter
+                .check_allowed(INVALID_LOGIN_RATE_LIMIT_SUBJECT, &client_ip, now)?;
+            state
+                .rate_limiter
+                .record_failure(INVALID_LOGIN_RATE_LIMIT_SUBJECT, &client_ip, now);
+            return Err(ServerError::Unauthorized("用户名或密码错误".to_owned()));
+        }
+    };
 
+    let subject = login_rate_limit_subject(&username);
     state
         .rate_limiter
-        .check_allowed(username.as_str(), &client_ip, now)?;
+        .check_allowed(&subject, &client_ip, now)?;
 
     let user_opt = state
         .store
@@ -173,29 +187,22 @@ pub async fn login(
             .map_err(|err| ServerError::Internal(format!("密码校验后台任务异常：{err}")))??;
 
     let Some(user) = user_opt else {
-        state
-            .rate_limiter
-            .record_failure(username.as_str(), &client_ip, now);
+        state.rate_limiter.record_failure(&subject, &client_ip, now);
         return Err(ServerError::Unauthorized("用户名或密码错误".to_owned()));
     };
 
-    if user.disabled {
-        state
-            .rate_limiter
-            .record_failure(username.as_str(), &client_ip, now);
-        return Err(ServerError::Unauthorized("账号已被禁用".to_owned()));
-    }
-
+    // 先核验口令正确性再检查禁用状态，避免未授权攻击者在不知密码的情况下枚举已禁用账号。
     if !verified {
-        state
-            .rate_limiter
-            .record_failure(username.as_str(), &client_ip, now);
+        state.rate_limiter.record_failure(&subject, &client_ip, now);
         return Err(ServerError::Unauthorized("用户名或密码错误".to_owned()));
     }
 
-    state
-        .rate_limiter
-        .record_success(username.as_str(), &client_ip);
+    if user.disabled {
+        state.rate_limiter.record_failure(&subject, &client_ip, now);
+        return Err(ServerError::Unauthorized("账号已被禁用".to_owned()));
+    }
+
+    state.rate_limiter.record_success(&subject, &client_ip);
     let (token, token_hash) = issue_bearer_token()?;
     let session = state
         .store

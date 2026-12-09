@@ -424,5 +424,47 @@ async fn health_derives_same_origin_relay_url_safely_when_public_url_unset()
     assert_eq!(h_explicit["relay_url"], "https://relay-explicit.example");
     srv_c.shutdown().await?;
 
+    // 5) 追加式反代链路下应采信最右侧 X-Forwarded-Host/Proto，且规范化双斜杠中继路径与升级头。
+    let mut appended = HeaderMap::new();
+    appended.insert(
+        "x-forwarded-host",
+        HeaderValue::from_static("evil.attacker, desk-real.example.com"),
+    );
+    appended.insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
+    let trusted_again: Vec<IpCidr> = vec!["127.0.0.1/32".parse()?];
+    assert_eq!(
+        derive_same_origin_relay_url(
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            &appended,
+            &trusted_again
+        ),
+        Some("https://desk-real.example.com/relay".to_owned()),
+        "追加式反代头应取最右侧可信代理追加值"
+    );
+
+    assert_eq!(
+        nndesk_server::http::relay_proxy::map_relay_upstream_path("/relay//evil.com/x", None),
+        "/evil.com/x"
+    );
+    let mut upgrade_headers = HeaderMap::new();
+    upgrade_headers.insert("upgrade", HeaderValue::from_static("websocket"));
+    upgrade_headers.insert("connection", HeaderValue::from_static("Upgrade"));
+    upgrade_headers.insert("content-length", HeaderValue::from_static("128"));
+    let cleaned_upgrade = sanitize_relay_proxy_headers(
+        &upgrade_headers,
+        SocketAddr::from(([127, 0, 0, 1], 3340)),
+        "203.0.113.10",
+        true,
+    );
+    assert!(cleaned_upgrade.get("content-length").is_none());
+    assert_eq!(
+        cleaned_upgrade.get("upgrade").and_then(|v| v.to_str().ok()),
+        Some("websocket")
+    );
+    assert_eq!(
+        nndesk_server::http::web_static::cache_control_for_path(std::path::Path::new("ui.js")),
+        "no-cache"
+    );
+
     Ok(())
 }

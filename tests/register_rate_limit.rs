@@ -185,3 +185,96 @@ async fn register_open_mode_rate_limits_per_ip_and_preserves_throttled_bucket()
     server.shutdown().await?;
     Ok(())
 }
+
+/// 回归锁死：
+/// 1. 登录接口传入非法格式用户名 `"__invite__"` 不得污染邀请码限流桶，且受自身固定非法桶限流；
+/// 2. 限流器在 30 分钟观察窗过期且未处于活跃锁定时必须自动清零陈旧失败计数；
+/// 3. 同一 `/64` IPv6 网段轮换主机后缀共享同一限流桶，阻断 IPv6 轮换绕过。
+#[tokio::test]
+async fn login_invalid_username_cannot_poison_invite_bucket_and_ipv6_uses_64_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
+    use chrono::{TimeDelta, Utc};
+    use nndesk_server::domain::LoginRateLimiter;
+
+    // 1) 限流器观察窗清零与 IPv6 /64 归并验证
+    let limiter = LoginRateLimiter::new();
+    let t0 = Utc::now();
+    for _ in 0..4 {
+        limiter.record_failure("login:alice", "2001:db8:abcd:0001::1", t0);
+    }
+    // 同一 /64 换后缀发起第 5 次失败即触发锁定
+    limiter.record_failure("login:alice", "2001:db8:abcd:0001::dead:beef", t0);
+    assert!(
+        limiter
+            .check_allowed("login:alice", "2001:db8:abcd:0001::9999", t0)
+            .is_err(),
+        "同一 /64 IPv6 网段轮换后缀必须共享防爆破锁定"
+    );
+
+    // 超过 30 分钟观察窗且已过锁定期后，陈旧计数应归零，单次误输不得直接触发锁定
+    let t1 = t0 + TimeDelta::minutes(35);
+    assert!(
+        limiter
+            .check_allowed("login:alice", "2001:db8:abcd:0001::1", t1)
+            .is_ok()
+    );
+    limiter.record_failure("login:alice", "2001:db8:abcd:0001::1", t1);
+    assert!(
+        limiter
+            .check_allowed("login:alice", "2001:db8:abcd:0001::1", t1)
+            .is_ok(),
+        "30 分钟观察窗过期后首次失败不应沿用旧计数立即锁死"
+    );
+
+    // 2) 端到端验证登录传入 "__invite__" 不会污染邀请注册桶
+    let dir = TempDir::new()?;
+    let trusted: Vec<IpCidr> = vec!["127.0.0.1/32".parse()?];
+    let server = RunningServer::start_with_password_params(
+        ServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: dir.path().to_path_buf(),
+            registration_mode: RegistrationMode::Invite,
+            invite_code: Some("INV-SAFE-2026".to_owned()),
+            disable_embedded_relay: true,
+            trusted_proxies: trusted,
+            ..ServerConfig::default()
+        },
+        fast_params(),
+    )
+    .await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    for attempt in 0..6 {
+        let resp = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header("x-forwarded-for", "198.51.100.77")
+            .json(&json!({
+                "username": "__invite__",
+                "password": "x"
+            }))
+            .send()
+            .await?;
+        if attempt < 5 {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    // 同一客户端 IP 使用正确邀请码注册仍应成功，证明邀请码桶未被 login("__invite__") 污染
+    let reg = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .header("x-forwarded-for", "198.51.100.77")
+        .json(&json!({
+            "username": "clean_invitee",
+            "password": "ValidPassword!123",
+            "invite_code": "INV-SAFE-2026"
+        }))
+        .send()
+        .await?;
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    server.shutdown().await?;
+    Ok(())
+}
