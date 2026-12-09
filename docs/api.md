@@ -223,7 +223,7 @@
   - 省略 `role` 时：桌面系统（`windows` / `macos` / `linux`）默认推导为 `"host"`；移动系统（`android` / `ios`）默认推导为 `"controller"`。
   - **防污染校验**：当 `os` 为 `"android"` 或 `"ios"` 时，若显式传入 `role = "host"`，服务端直接拒绝并返回 `400 invalid_input`；桌面系统可按需显式传 `"controller"`（纯控制端模式）。
 - `favorite`、`wol_mac`、`wol_broadcast`、`relay_url`：可选；`wol_mac` 自动规范化为大写冒号格式。
-- `direct_addrs`：可选（默认 `[]`），每项须为合法 `SocketAddr`（`ip:port`），最多 32 条。
+- `direct_addrs`：可选（默认 `[]`），每项须为合法 `SocketAddr`（`ip:port`），最多 32 条；服务端自动清洗剔除 `198.18.0.0/15`（Clash/Mihomo Fake-IP）、`fdfe:dcba:9876::/48`（TUN IPv6）以及未指定/多播地址。
 
 **响应（`200 OK`）**：单条 `DeviceView`（含 `role` 与 `online: true`，字段见 4.8）。
 
@@ -318,7 +318,15 @@
 }
 ```
 
-## 5. 本地联调验证步骤
+## 5. 零安装 Web 托管、同源 `/relay` 路由与反代/CORS 配置
+
+- **零安装 Web 主控端（`/web/`）**：通过 `--web-dir <PATH>` / `NNDESK_SERVER_WEB_DIR` / TOML `web_dir` 挂载静态产物（未显式配置时自动按序探测 `./web` 与 `../nndesk-web/dist`）。`GET /web` 永久重定向至 `/web/`；静态服务精确返回 `.wasm` (`application/wasm`)、`.js` (`text/javascript; charset=utf-8`)、`.webmanifest` (`application/manifest+json; charset=utf-8`) 与 `X-Content-Type-Options: nosniff`，并严防目录穿越。
+- **主 HTTP 端口同源 `/relay` 代理**：当内置 `iroh-relay` 启用时，主 HTTP 端口自动挂载 `/relay`、`/relay/*`（含 WebSocket Upgrade 与 `/relay/ping`、`/relay/generate_204`）及 `/ping`、`/generate_204`，支持在单一 HTTPS 域名下让 `/web/`、`/api/v1/*` 与 `wss://<同域>/relay` 同源零 Mixed Content，同时保留独立 `--relay-bind :3340` 100% 兼容桌面/移动端。
+- **可信反代真实 IP 提取**：通过 `--trusted-proxy <IP|CIDR>` / `NNDESK_SERVER_TRUSTED_PROXIES` / TOML `trusted_proxies` 指定可信反向代理网段；仅当 TCP 对端命中该列表时才从右向左剥离可信代理提取 `X-Forwarded-For`（或回退 `X-Real-IP`），否则忽略请求头防伪造绕过限流。
+- **受控 CORS**：通过 `--cors-allow-origin <ORIGIN|*>` / `NNDESK_SERVER_CORS_ALLOW_ORIGINS` / TOML `cors_allow_origins` 为独立静态 CDN 部署的 `nndesk-web` 放行 `/api/v1/*` 跨域与 `OPTIONS` 预检请求（默认关闭）。
+- **后台自维**：服务端启动及后台周期任务自动回收过期/已吊销 `sessions` 记录（每 15 分钟），并巡检自签名 QAD 证书剩余有效期（`< 7 天` 或已过期时自动重签并原子同步至 QUIC 服务端与 `/api/v1/health`）。
+
+## 6. 本地联调验证步骤
 
 ```powershell
 # 1. 启动本地服务端（开放注册 + 内置 Iroh Relay）
@@ -333,4 +341,4 @@ curl.exe -s -X POST http://127.0.0.1:21116/api/v1/auth/register `
   -d '{"username":"demo","password":"DemoPassword!123"}'
 ```
 
-> 本接口文档中全部 10 个端点、SQLite `v1 -> v2` 平滑迁移、移动端 `controller` 默认隔离与 `controller_endpoint_ids` 白名单、防爆破锁定、TTL 在线翻转、跨账号 404 隔离、注销 `DELETE` 吊销闭环以及内置 Iroh Relay 端到端转发均已由 `tests/auth_and_devices.rs` 与 `tests/embedded_relay_e2e.rs` 实测覆盖。
+> 本接口文档中全部接口、SQLite `v1 -> v2` 平滑迁移、防爆破容量淘汰保护、时序侧信道防护、可信反代 IP 提取、Fake-IP 清洗、过期会话回收、QAD 证书热轮换、`/web/` WASM MIME 托管、同端口 `/relay` 代理与受控 CORS 均已由 `tests/` 全套集成测试实测覆盖。
