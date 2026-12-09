@@ -6,6 +6,7 @@
 //! @author kongweiguang
 
 mod devices;
+mod migrations;
 
 pub use devices::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput, UserDeviceCounts};
 
@@ -27,8 +28,6 @@ use crate::{
     domain::{SessionRecord, UserRecord},
     error::ServerError,
 };
-
-const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// 线程安全、支持异步调用的 SQLite 持久化仓库。
 #[derive(Clone)]
@@ -53,7 +52,7 @@ impl SqliteStore {
             ))
         })?;
         configure_connection(&conn)?;
-        run_migrations(&mut conn)?;
+        migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -298,6 +297,70 @@ impl SqliteStore {
         .await
     }
 
+    /// 清理所有已过期（`expires_at <= now`）或已吊销（`revoked_at IS NOT NULL`）的会话记录，返回删除行数。
+    ///
+    /// 设计说明：
+    /// - 在单个 `Immediate` 事务内先批量删除所有 `revoked_at IS NOT NULL` 记录；
+    /// - 再通过 SQLite `julianday` 粗筛叠加 1 秒安全边界，并在 Rust 侧精确按 RFC3339 UTC 时刻比较
+    ///   `expires_at <= now`，兼容不同时区偏移与纳秒精度格式，防止长期运行后 `sessions` 表无限膨胀。
+    pub async fn purge_expired_and_revoked_sessions(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<u64, ServerError> {
+        let now_str = now.to_rfc3339();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+
+            let revoked_deleted = tx
+                .execute("DELETE FROM sessions WHERE revoked_at IS NOT NULL", [])
+                .map_err(map_sqlite_err)?;
+
+            let candidates: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, expires_at FROM sessions
+                         WHERE julianday(expires_at) IS NULL
+                            OR julianday(expires_at) <= julianday(?1) + (1.0 / 86400.0)",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![now_str], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(map_sqlite_err)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_err)?
+            };
+
+            let mut expired_deleted = 0usize;
+            for (session_id, expires_raw) in candidates {
+                let is_expired = parse_rfc3339(&expires_raw).is_ok_and(|dt| dt <= now);
+                if is_expired {
+                    expired_deleted += tx
+                        .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
+                        .map_err(map_sqlite_err)?;
+                }
+            }
+
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok((revoked_deleted + expired_deleted) as u64)
+        })
+        .await
+    }
+
+    /// 统计当前 `sessions` 表中的总行数，用于长期稳定性验证与清理后观测。
+    pub async fn count_sessions(&self) -> Result<u64, ServerError> {
+        self.with_conn(|conn| {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .map_err(map_sqlite_err)?;
+            Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
     /// 统一在阻塞线程池持有连接锁执行 SQLite 事务与查询，避免卡死异步事件循环。
     pub(super) async fn with_conn<F, R>(&self, work: F) -> Result<R, ServerError>
     where
@@ -327,125 +390,6 @@ fn configure_connection(conn: &Connection) -> Result<(), ServerError> {
     )
     .map_err(map_sqlite_err)?;
     Ok(())
-}
-
-/// 原子执行数据库表结构迁移，并拒绝高于当前服务端版本的未来 schema 防止静默损坏。
-fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_sqlite_err)?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
-            version INTEGER PRIMARY KEY,
-            applied_at TEXT NOT NULL
-        );",
-    )
-    .map_err(map_sqlite_err)?;
-
-    let current: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(map_sqlite_err)?;
-
-    if current > CURRENT_SCHEMA_VERSION {
-        return Err(ServerError::Storage(format!(
-            "数据库 schema 版本 v{current} 高于当前服务端支持的最高版本 v{CURRENT_SCHEMA_VERSION}"
-        )));
-    }
-
-    if current < 1 {
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                disabled INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                token_hash TEXT NOT NULL UNIQUE,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                revoked_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
-
-            CREATE TABLE IF NOT EXISTS devices (
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                endpoint_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                os TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'host',
-                favorite INTEGER NOT NULL DEFAULT 0,
-                wol_mac TEXT,
-                wol_broadcast TEXT,
-                relay_url TEXT,
-                direct_addrs_json TEXT NOT NULL DEFAULT '[]',
-                last_seen_at TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, endpoint_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_devices_user_last_seen
-                ON devices(user_id, last_seen_at DESC);",
-        )
-        .map_err(map_sqlite_err)?;
-
-        let applied_at = Utc::now().to_rfc3339();
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            params![1_i64, applied_at],
-        )
-        .map_err(map_sqlite_err)?;
-    }
-
-    if current < 2 {
-        // v1 -> v2 平滑升级：幂等检测列存在性，为存量 v1 库无损补齐 role 列（存量记录默认 'host'）。
-        if !table_has_column(&tx, "devices", "role")? {
-            tx.execute_batch("ALTER TABLE devices ADD COLUMN role TEXT NOT NULL DEFAULT 'host';")
-                .map_err(map_sqlite_err)?;
-        }
-        tx.execute(
-            "UPDATE devices SET role = 'controller'
-             WHERE LOWER(os) IN ('android', 'ios') AND role != 'controller'",
-            [],
-        )
-        .map_err(map_sqlite_err)?;
-
-        let applied_at = Utc::now().to_rfc3339();
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            params![2_i64, applied_at],
-        )
-        .map_err(map_sqlite_err)?;
-    }
-
-    tx.commit().map_err(map_sqlite_err)?;
-    Ok(())
-}
-
-/// 在迁移事务内通过 `pragma_table_info` 安全检测目标表是否已包含指定列，确保 `ALTER TABLE` 幂等重入。
-fn table_has_column(
-    tx: &rusqlite::Transaction<'_>,
-    table: &str,
-    column: &str,
-) -> Result<bool, ServerError> {
-    let exists: i64 = tx
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM pragma_table_info(?1) WHERE LOWER(name) = LOWER(?2)
-             )",
-            params![table, column],
-            |row| row.get(0),
-        )
-        .map_err(map_sqlite_err)?;
-    Ok(exists != 0)
 }
 
 /// 将 SQLite 行映射为 `UserRecord`。

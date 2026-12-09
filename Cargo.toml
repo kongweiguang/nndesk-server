@@ -14,9 +14,13 @@ argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "z
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
 base64 = "0.22"
 blake3 = "1.8"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 iroh-relay = { version = "1.5", features = ["server"] }
 rcgen = "0.14"
 rusqlite = { version = "=0.43.0", features = ["bundled"] }

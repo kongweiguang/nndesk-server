@@ -40,6 +40,7 @@ fn test_server_config(
         invite_code: invite_code.map(str::to_owned),
         heartbeat_ttl: Duration::from_secs(heartbeat_ttl_secs),
         session_ttl: Duration::from_secs(3600),
+        ..ServerConfig::default()
     }
 }
 

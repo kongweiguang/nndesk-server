@@ -1,4 +1,4 @@
-//! NNDesk 自托管单二进制服务端库入口：组合 SQLite 存储、内置 Iroh Relay 与 Axum HTTP API。
+//! NNDesk 自托管单二进制服务端库入口：组合 SQLite 存储、内置 Iroh Relay、后台运维回收与 Axum HTTP API。
 //!
 //! @author kongweiguang
 
@@ -7,12 +7,18 @@ pub mod domain;
 pub mod error;
 pub mod http;
 pub mod relay;
-mod relay_tls;
+pub mod relay_tls;
 pub mod security;
 pub mod storage;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
+use chrono::{DateTime, Utc};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use tracing::{info, warn};
 
@@ -20,28 +26,37 @@ use crate::{
     config::ServerConfig,
     domain::LoginRateLimiter,
     error::ServerError,
-    http::{AppState, build_router},
+    http::{AppState, build_router, web_static::resolve_effective_web_dir},
     relay::EmbeddedRelay,
-    security::PasswordHashParams,
+    relay_tls::QadCertRotator,
+    security::{PasswordHashParams, build_dummy_password_hash},
     storage::SqliteStore,
 };
 
 const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAINTENANCE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// 后台定时清理已过期与已吊销会话的巡检间隔（15 分钟）。
+const SESSION_PURGE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// 后台定时巡检自签名 QAD 证书剩余有效期的间隔（1 小时）。
+const QAD_CERT_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// 运行中的 `nndesk-server` 完整服务实例句柄，提供实际监听地址查询与有界优雅关闭。
+/// 运行中的 `nndesk-server` 完整服务实例句柄，提供实际监听地址查询、热轮换观测与有界优雅关闭。
 pub struct RunningServer {
     http_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
     relay_quic_addr: Option<SocketAddr>,
     advertised_relay_url: Option<String>,
     embedded_relay_enabled: bool,
+    web_dir: Option<PathBuf>,
     relay: EmbeddedRelay,
     http_shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<Result<(), ServerError>>,
+    maintenance_shutdown_tx: Option<oneshot::Sender<()>>,
+    maintenance_task: JoinHandle<()>,
 }
 
 impl RunningServer {
-    /// 按生产默认 Argon2id 参数启动完整服务端（SQLite 迁移 + 内置/外置 Relay + HTTP API）。
+    /// 按生产默认 Argon2id 参数启动完整服务端（SQLite 迁移 + 启动会话清理 + 内置/外置 Relay + HTTP API）。
     pub async fn start(config: ServerConfig) -> Result<Self, ServerError> {
         Self::start_with_password_params(config, PasswordHashParams::default()).await
     }
@@ -53,24 +68,41 @@ impl RunningServer {
     ) -> Result<Self, ServerError> {
         config.validate()?;
         let checked_params = password_params.validated()?;
+        let dummy_password_hash = Arc::new(build_dummy_password_hash(checked_params)?);
+        let effective_web_dir = resolve_effective_web_dir(config.web_dir.as_deref())?;
+
         let store = SqliteStore::open(&config.database_path())?;
-        let relay = EmbeddedRelay::start(&config).await?;
+        let purged_on_boot = store.purge_expired_and_revoked_sessions(Utc::now()).await?;
+        if purged_on_boot > 0 {
+            info!(
+                purged_sessions = purged_on_boot,
+                "启动时已自动清理历史过期及已吊销会话记录"
+            );
+        }
+
+        let shared_quic_cert_pem = Arc::new(RwLock::new(None));
+        let relay =
+            EmbeddedRelay::start_with_shared_cert_pem(&config, Arc::clone(&shared_quic_cert_pem))
+                .await?;
         let relay_addr = relay.bound_addr();
+        let relay_proxy_addr = relay.local_proxy_target();
         let relay_quic_addr = relay.quic_bound_addr();
         let advertised_relay_url = relay.advertised_url().map(str::to_owned);
         let embedded_relay_enabled = relay.is_embedded_enabled();
         let relay_quic_port = relay_quic_addr.map(|addr| addr.port());
-        let relay_quic_cert_pem = relay.quic_cert_pem().map(str::to_owned);
 
         let state = AppState {
             config: Arc::new(config.clone()),
-            store,
+            store: store.clone(),
             rate_limiter: Arc::new(LoginRateLimiter::new()),
             password_params: checked_params,
+            dummy_password_hash,
             advertised_relay_url: advertised_relay_url.clone(),
             embedded_relay_enabled,
+            embedded_relay_proxy_addr: relay_proxy_addr,
             relay_quic_port,
-            relay_quic_cert_pem,
+            relay_quic_cert_pem: shared_quic_cert_pem,
+            web_dir: effective_web_dir.clone().map(Arc::new),
         };
         let router = build_router(state);
 
@@ -108,11 +140,18 @@ impl RunningServer {
             .map_err(|err| ServerError::Internal(format!("HTTP 服务运行异常：{err}")))
         });
 
+        let (maint_shutdown_tx, maint_shutdown_rx) = oneshot::channel::<()>();
+        let maintenance_task =
+            spawn_maintenance_task(store, relay.qad_cert_rotator(), maint_shutdown_rx);
+
         info!(
             http_bind = %http_addr,
             relay_bind = ?relay_addr,
             relay_quic_bind = ?relay_quic_addr,
             relay_url = ?advertised_relay_url,
+            web_dir = ?effective_web_dir,
+            trusted_proxy_count = config.trusted_proxies.len(),
+            cors_origin_count = config.cors_allow_origins.len(),
             registration_mode = config.registration_mode.as_str(),
             "nndesk-server 已就绪"
         );
@@ -123,9 +162,12 @@ impl RunningServer {
             relay_quic_addr,
             advertised_relay_url,
             embedded_relay_enabled,
+            web_dir: effective_web_dir,
             relay,
             http_shutdown_tx: Some(shutdown_tx),
             http_task,
+            maintenance_shutdown_tx: Some(maint_shutdown_tx),
+            maintenance_task,
         })
     }
 
@@ -159,8 +201,35 @@ impl RunningServer {
         self.embedded_relay_enabled
     }
 
-    /// 在有界超时内依次优雅停止 HTTP 服务与内置 Iroh Relay，释放全部监听端口与任务。
+    /// 返回实际挂载的 Web 主控端静态目录（未挂载时返回 `None`）。
+    pub fn web_dir(&self) -> Option<&PathBuf> {
+        self.web_dir.as_ref()
+    }
+
+    /// 返回当前自动签发 QAD 证书的到期 Unix 时间戳（未启用 QAD 或外部自定义证书返回 `None`）。
+    pub fn relay_quic_cert_not_after_unix(&self) -> Option<i64> {
+        self.relay.quic_cert_not_after_unix()
+    }
+
+    /// 在指定时刻触发一次 QAD 证书有效期检查与必要的原子热轮换，返回是否发生重签切换。
+    pub fn check_and_rotate_qad_cert_at(&self, now: DateTime<Utc>) -> Result<bool, ServerError> {
+        self.relay.check_and_rotate_qad_cert_at(now)
+    }
+
+    /// 在有界超时内依次优雅停止后台维护任务、HTTP 服务与内置 Iroh Relay，释放全部监听端口与任务。
     pub async fn shutdown(mut self) -> Result<(), ServerError> {
+        if let Some(tx) = self.maintenance_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let maint_abort = self.maintenance_task.abort_handle();
+        if tokio::time::timeout(MAINTENANCE_SHUTDOWN_TIMEOUT, self.maintenance_task)
+            .await
+            .is_err()
+        {
+            maint_abort.abort();
+            warn!("后台运维巡检任务关闭超时，已强制中止");
+        }
+
         if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -179,4 +248,48 @@ impl RunningServer {
         self.relay.shutdown().await;
         http_result
     }
+}
+
+/// 启动后台周期维护任务：每 15 分钟清理过期/已吊销会话，每 1 小时检查并热轮换临期自签 QAD 证书。
+fn spawn_maintenance_task(
+    store: SqliteStore,
+    qad_rotator: Option<QadCertRotator>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut session_tick = tokio::time::interval(SESSION_PURGE_INTERVAL);
+        session_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 跳过首次立即可用的 tick（启动前已同步执行过首轮清理与证书加载）。
+        session_tick.tick().await;
+
+        let mut cert_tick = tokio::time::interval(QAD_CERT_CHECK_INTERVAL);
+        cert_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        cert_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    break;
+                }
+                _ = session_tick.tick() => {
+                    match store.purge_expired_and_revoked_sessions(Utc::now()).await {
+                        Ok(purged) if purged > 0 => {
+                            info!(purged_sessions = purged, "后台定时任务已清理过期与已吊销会话");
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "后台定时清理过期会话失败");
+                        }
+                    }
+                }
+                _ = cert_tick.tick() => {
+                    if let Some(rotator) = &qad_rotator
+                        && let Err(err) = rotator.check_and_rotate_at(Utc::now())
+                    {
+                        warn!(error = %err, "后台巡检并热轮换 QUIC QAD 证书失败");
+                    }
+                }
+            }
+        }
+    })
 }

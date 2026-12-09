@@ -49,6 +49,7 @@ async fn embedded_iroh_relay_forwards_real_iroh_1_5_quic_traffic()
         invite_code: None,
         heartbeat_ttl: Duration::from_secs(90),
         session_ttl: Duration::from_secs(3600),
+        ..ServerConfig::default()
     };
     let fast_params = PasswordHashParams {
         memory_kib: 1024,
@@ -172,6 +173,9 @@ heartbeat_ttl_secs = 45
         invite_code: Some("FROM-CLI".to_owned()),
         heartbeat_ttl_secs: None,
         session_ttl_secs: None,
+        trusted_proxies: Vec::new(),
+        web_dir: None,
+        cors_allow_origins: Vec::new(),
     })?;
     assert!(merged.disable_embedded_relay);
     assert_eq!(merged.registration_mode, RegistrationMode::Invite);
@@ -247,6 +251,7 @@ async fn embedded_relay_qad_advertises_cert_and_reports_observed_addr()
         invite_code: None,
         heartbeat_ttl: Duration::from_secs(90),
         session_ttl: Duration::from_secs(3600),
+        ..ServerConfig::default()
     };
     let fast_params = PasswordHashParams {
         memory_kib: 1024,

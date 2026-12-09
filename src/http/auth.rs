@@ -142,6 +142,18 @@ pub async fn login(
         .store
         .find_user_by_username(username.as_str().to_owned())
         .await?;
+
+    // 无论用户名是否存在均执行同等参数的 Argon2id 校验，消除 ~30ms 用户名枚举时序侧信道。
+    let candidate_password = Zeroizing::new(payload.password);
+    let target_hash = match &user_opt {
+        Some(user) => user.password_hash.clone(),
+        None => state.dummy_password_hash.as_ref().clone(),
+    };
+    let verified =
+        task::spawn_blocking(move || verify_password(candidate_password.as_str(), &target_hash))
+            .await
+            .map_err(|err| ServerError::Internal(format!("密码校验后台任务异常：{err}")))??;
+
     let Some(user) = user_opt else {
         state
             .rate_limiter
@@ -155,13 +167,6 @@ pub async fn login(
             .record_failure(username.as_str(), &client_ip, now);
         return Err(ServerError::Unauthorized("账号已被禁用".to_owned()));
     }
-
-    let candidate_password = Zeroizing::new(payload.password);
-    let stored_hash = user.password_hash.clone();
-    let verified =
-        task::spawn_blocking(move || verify_password(candidate_password.as_str(), &stored_hash))
-            .await
-            .map_err(|err| ServerError::Internal(format!("密码校验后台任务异常：{err}")))??;
 
     if !verified {
         state

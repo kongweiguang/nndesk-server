@@ -105,6 +105,21 @@ pub fn verify_password(password: &str, phc_hash: &str) -> Result<bool, ServerErr
     ))
 }
 
+/// 使用与当前服务端相同的 Argon2id 参数构造预置虚拟密码哈希，供未知用户名登录分支执行同成本校验，
+/// 消除账号存在与否导致的 ~30ms 用户名枚举时序侧信道。
+pub fn build_dummy_password_hash(params: PasswordHashParams) -> Result<String, ServerError> {
+    let checked = params.validated()?;
+    // 固定 16 字节非敏感域分离盐：仅用于同参数空转耗时对齐，绝不对应任何真实用户凭据。
+    const DUMMY_SALT: [u8; ARGON2_SALT_BYTES] = *b"nndesk-dummy-slt";
+    let digest = derive_argon2id(b"nndesk-timing-guard-placeholder", &DUMMY_SALT, checked)?;
+    let salt_b64 = STANDARD_NO_PAD.encode(DUMMY_SALT);
+    let hash_b64 = STANDARD_NO_PAD.encode(digest.as_slice());
+    Ok(format!(
+        "$argon2id$v=19$m={},t={},p={}${salt_b64}${hash_b64}",
+        checked.memory_kib, checked.iterations, checked.parallelism
+    ))
+}
+
 /// 签发新的 32 字节密码学随机 Bearer Token，并返回 `(明文 Token, 持久化 BLAKE3 十六进制摘要)`。
 pub fn issue_bearer_token() -> Result<(Zeroizing<String>, String), ServerError> {
     let mut random_bytes = Zeroizing::new([0u8; BEARER_TOKEN_RANDOM_BYTES]);

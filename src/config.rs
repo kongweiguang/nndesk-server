@@ -10,7 +10,7 @@ use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::error::ServerError;
+use crate::{domain::IpCidr, error::ServerError};
 
 /// 默认 HTTP API 监听地址。
 pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:21116";
@@ -124,6 +124,26 @@ pub struct CliArgs {
     /// 登录会话 Token 有效期（秒，默认 2592000 即 30 天）。
     #[arg(long, env = "NNDESK_SERVER_SESSION_TTL_SECS")]
     pub session_ttl_secs: Option<u64>,
+
+    /// 可信反向代理 IP 或 CIDR 列表（可重复传参或逗号分隔），仅命中时信任 `X-Forwarded-For` / `X-Real-IP`。
+    #[arg(
+        long = "trusted-proxy",
+        env = "NNDESK_SERVER_TRUSTED_PROXIES",
+        value_delimiter = ','
+    )]
+    pub trusted_proxies: Vec<IpCidr>,
+
+    /// 零安装 Web 主控端静态文件目录（挂载于 `/web/`；未配置时自动探测 `./web` 与 `../nndesk-web/dist`）。
+    #[arg(long, env = "NNDESK_SERVER_WEB_DIR")]
+    pub web_dir: Option<PathBuf>,
+
+    /// 允许跨域访问 `/api/v1/*` 的前端源站（如 `https://web.example.com` 或 `*`，可重复传参或逗号分隔）。
+    #[arg(
+        long = "cors-allow-origin",
+        env = "NNDESK_SERVER_CORS_ALLOW_ORIGINS",
+        value_delimiter = ','
+    )]
+    pub cors_allow_origins: Vec<String>,
 }
 
 /// 可选 TOML 配置文件结构，全部字段均为可选以便按需覆盖。
@@ -143,6 +163,9 @@ pub struct FileConfig {
     pub invite_code: Option<String>,
     pub heartbeat_ttl_secs: Option<u64>,
     pub session_ttl_secs: Option<u64>,
+    pub trusted_proxies: Option<Vec<IpCidr>>,
+    pub web_dir: Option<PathBuf>,
+    pub cors_allow_origins: Option<Vec<String>>,
 }
 
 /// 经合并与校验后的最终服务端不可变运行配置。
@@ -161,6 +184,9 @@ pub struct ServerConfig {
     pub invite_code: Option<String>,
     pub heartbeat_ttl: Duration,
     pub session_ttl: Duration,
+    pub trusted_proxies: Vec<IpCidr>,
+    pub web_dir: Option<PathBuf>,
+    pub cors_allow_origins: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -180,6 +206,9 @@ impl Default for ServerConfig {
             invite_code: None,
             heartbeat_ttl: Duration::from_secs(DEFAULT_HEARTBEAT_TTL_SECS),
             session_ttl: Duration::from_secs(DEFAULT_SESSION_TTL_SECS),
+            trusted_proxies: Vec::new(),
+            web_dir: None,
+            cors_allow_origins: Vec::new(),
         }
     }
 }
@@ -236,6 +265,18 @@ impl ServerConfig {
             .session_ttl_secs
             .or(file_cfg.session_ttl_secs)
             .unwrap_or(DEFAULT_SESSION_TTL_SECS);
+        let trusted_proxies = if !cli.trusted_proxies.is_empty() {
+            cli.trusted_proxies
+        } else {
+            file_cfg.trusted_proxies.unwrap_or_default()
+        };
+        let web_dir = cli.web_dir.or(file_cfg.web_dir);
+        let raw_cors = if !cli.cors_allow_origins.is_empty() {
+            cli.cors_allow_origins
+        } else {
+            file_cfg.cors_allow_origins.unwrap_or_default()
+        };
+        let cors_allow_origins = normalize_cors_allow_origins(&raw_cors)?;
 
         let config = Self {
             bind,
@@ -251,6 +292,9 @@ impl ServerConfig {
             invite_code,
             heartbeat_ttl: Duration::from_secs(heartbeat_ttl_secs),
             session_ttl: Duration::from_secs(session_ttl_secs),
+            trusted_proxies,
+            web_dir,
+            cors_allow_origins,
         };
         config.validate()?;
         Ok(config)
@@ -288,6 +332,9 @@ impl ServerConfig {
             return Err(ServerError::Config(
                 "session_ttl_secs 必须在 60 秒到 365 天之间".to_owned(),
             ));
+        }
+        for origin in &self.cors_allow_origins {
+            validate_cors_origin_str(origin)?;
         }
         Ok(())
     }
@@ -333,4 +380,46 @@ pub fn validate_relay_url_str(raw: &str) -> Result<String, ServerError> {
         )));
     }
     Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+/// 规范化并去重 CORS 允许源站列表，过滤空项并逐条执行合法性校验。
+fn normalize_cors_allow_origins(raw: &[String]) -> Result<Vec<String>, ServerError> {
+    let mut normalized = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid = validate_cors_origin_str(trimmed)?;
+        if !normalized.contains(&valid) {
+            normalized.push(valid);
+        }
+    }
+    Ok(normalized)
+}
+
+/// 校验单个 CORS 允许源站：仅允许 `*` 或不带路径/查询串的标准 `http(s)://host[:port]` 源站。
+pub fn validate_cors_origin_str(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed == "*" {
+        return Ok("*".to_owned());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| ServerError::Config(format!("非法 CORS 允许源站 `{raw}`：{err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ServerError::Config(format!(
+            "CORS 允许源站必须为 `*` 或合法 `http(s)://host[:port]`：`{raw}`"
+        )));
+    }
+    if (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ServerError::Config(format!(
+            "CORS 允许源站不能包含路径、查询参数或认证信息：`{raw}`"
+        )));
+    }
+    Ok(parsed.origin().ascii_serialization())
 }

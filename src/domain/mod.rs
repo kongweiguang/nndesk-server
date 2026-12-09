@@ -1,10 +1,16 @@
-//! 服务端核心领域模型、输入规范化校验与登录防爆破指数退避限流器。
+//! 服务端核心领域模型、输入规范化校验、网络地址清洗与登录防爆破限流器。
 //!
 //! 严禁包含任何 SQLite、HTTP 或 Iroh 运行期耦合，保证所有业务不变量集中校验、可独立测试。
 //!
 //! @author kongweiguang
 
-use std::{collections::HashMap, net::SocketAddr, str::FromStr, sync::Mutex, time::Duration};
+mod net;
+mod rate_limiter;
+
+pub use net::{IpCidr, is_filtered_direct_ip, normalize_direct_addrs};
+pub use rate_limiter::{LoginRateLimiter, MAX_BRUTE_FORCE_TRACKED_KEYS};
+
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -22,11 +28,6 @@ pub const MIN_PASSWORD_LEN: usize = 8;
 pub const MAX_PASSWORD_BYTES: usize = 128;
 /// 单台设备最多保存的直连候选地址条数，防止恶意超大 JSON 膨胀数据库。
 pub const MAX_DIRECT_ADDRS: usize = 32;
-
-const MAX_BRUTE_FORCE_TRACKED_KEYS: usize = 10_000;
-const BRUTE_FORCE_FREE_ATTEMPTS: u32 = 5;
-const BRUTE_FORCE_BASE_LOCK_SECS: u64 = 15;
-const BRUTE_FORCE_MAX_LOCK_SECS: u64 = 900;
 
 /// 规范化后的唯一用户名值对象（3–32 字符，小写 ASCII 字母/数字/`_`/`-`/`.`）。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -303,34 +304,6 @@ pub fn normalize_optional_relay_url(raw: Option<&str>) -> Result<Option<String>,
     Ok(Some(value.to_owned()))
 }
 
-/// 校验并保序去重直连套接字地址列表，强制数量与 `SocketAddr` 语法合法。
-pub fn normalize_direct_addrs(addrs: &[String]) -> Result<Vec<String>, ServerError> {
-    if addrs.len() > MAX_DIRECT_ADDRS {
-        return Err(ServerError::invalid_input(
-            "direct_addrs",
-            format!("直连地址数量不能超过 {MAX_DIRECT_ADDRS} 条"),
-        ));
-    }
-    let mut normalized = Vec::with_capacity(addrs.len());
-    for entry in addrs {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed = SocketAddr::from_str(trimmed).map_err(|err| {
-            ServerError::invalid_input(
-                "direct_addrs",
-                format!("非法直连套接字地址 `{trimmed}`：{err}"),
-            )
-        })?;
-        let canonical = parsed.to_string();
-        if !normalized.contains(&canonical) {
-            normalized.push(canonical);
-        }
-    }
-    Ok(normalized)
-}
-
 /// 数据库持久化的账号记录视图。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserRecord {
@@ -381,101 +354,4 @@ impl DeviceRecord {
             .to_std()
             .is_ok_and(|duration| duration <= heartbeat_ttl)
     }
-}
-
-#[derive(Clone, Debug)]
-struct LoginAttemptState {
-    failures: u32,
-    locked_until: Option<DateTime<Utc>>,
-    last_attempt_at: DateTime<Utc>,
-}
-
-/// 基于 `(username, client_ip)` 的内存登录防爆破指数退避限流器，防止撞库攻击与无界内存膨胀。
-#[derive(Debug, Default)]
-pub struct LoginRateLimiter {
-    entries: Mutex<HashMap<(String, String), LoginAttemptState>>,
-}
-
-impl LoginRateLimiter {
-    /// 创建空的防爆破限流器。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 核验指定 `(username, client_ip)` 当前是否允许尝试登录；处于锁定期返回 `TooManyRequests`。
-    pub fn check_allowed(
-        &self,
-        username: &str,
-        client_ip: &str,
-        now: DateTime<Utc>,
-    ) -> Result<(), ServerError> {
-        let key = (username.to_ascii_lowercase(), client_ip.to_owned());
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(state) = guard.get(&key)
-            && let Some(until) = state.locked_until
-        {
-            let remaining = until.signed_duration_since(now).num_seconds();
-            if remaining > 0 {
-                return Err(ServerError::TooManyRequests {
-                    retry_after_secs: remaining as u64,
-                });
-            }
-        }
-        if guard.len() > MAX_BRUTE_FORCE_TRACKED_KEYS {
-            prune_stale_entries(&mut guard, now);
-        }
-        Ok(())
-    }
-
-    /// 记录一次登录失败并在超过免费阈值后施加指数退避锁定（15s → 30s → 60s … 上限 900s）。
-    pub fn record_failure(&self, username: &str, client_ip: &str, now: DateTime<Utc>) {
-        let key = (username.to_ascii_lowercase(), client_ip.to_owned());
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.len() >= MAX_BRUTE_FORCE_TRACKED_KEYS && !guard.contains_key(&key) {
-            prune_stale_entries(&mut guard, now);
-            if guard.len() >= MAX_BRUTE_FORCE_TRACKED_KEYS {
-                guard.clear();
-            }
-        }
-        let entry = guard.entry(key).or_insert(LoginAttemptState {
-            failures: 0,
-            locked_until: None,
-            last_attempt_at: now,
-        });
-        entry.failures = entry.failures.saturating_add(1);
-        entry.last_attempt_at = now;
-        if entry.failures >= BRUTE_FORCE_FREE_ATTEMPTS {
-            let exponent = (entry.failures - BRUTE_FORCE_FREE_ATTEMPTS).min(10);
-            let lock_secs = (BRUTE_FORCE_BASE_LOCK_SECS.saturating_mul(1u64 << exponent))
-                .min(BRUTE_FORCE_MAX_LOCK_SECS);
-            entry.locked_until = Some(now + chrono::TimeDelta::seconds(lock_secs as i64));
-        }
-    }
-
-    /// 登录成功后立即清除该组合的失败计数。
-    pub fn record_success(&self, username: &str, client_ip: &str) {
-        let key = (username.to_ascii_lowercase(), client_ip.to_owned());
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(&key);
-    }
-}
-
-/// 清理超过 30 分钟未活跃且未锁定的限流记录，防止长时间运行内存泄漏。
-fn prune_stale_entries(
-    entries: &mut HashMap<(String, String), LoginAttemptState>,
-    now: DateTime<Utc>,
-) {
-    let cutoff = now - chrono::TimeDelta::minutes(30);
-    entries.retain(|_, state| {
-        state.locked_until.is_some_and(|until| until > now) || state.last_attempt_at > cutoff
-    });
 }
