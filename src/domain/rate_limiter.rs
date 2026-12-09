@@ -1,20 +1,30 @@
-//! 登录防爆破指数退避限流器：防止撞库攻击、大容量淘汰绕过与无界内存膨胀。
+//! 登录防爆破指数退避限流器与账号注册速率限制器：防止撞库、邀请码爆破、大容量淘汰绕过与 Argon2id CPU 洪泛。
 //!
 //! 关键安全设计：
-//! - 达到容量上限（默认 `10,000`）时严禁全表清空，杜绝攻击者用海量随机用户名冲掉已被锁定的目标账号；
-//! - 淘汰分三级执行：优先清理所有已过锁定期且超出观察窗的过期条目；仍满时优先淘汰最旧的未锁定条目；
-//!   仅当全表均处于活跃锁定期时才淘汰最旧单条记录，确保已锁定账号不被随机账号洪水驱逐。
+//! - 达到容量上限（默认 `10,000`）时严禁全表清空，杜绝攻击者用海量随机用户名或伪造键冲掉已锁定条目；
+//! - 登录防爆破淘汰分三级执行：先清理过期条目 -> 再优先淘汰最旧未锁定条目 -> 仅全表锁定才淘汰最旧单条；
+//! - 注册限流采用单 IP 滑动时间窗（默认每 15 分钟最多 10 次），拦截开放注册 Argon2id 算力洪泛。
 //!
 //! @author kongweiguang
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Mutex,
+};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::error::ServerError;
 
-/// 默认最大追踪 `(username, client_ip)` 条目数上限。
+/// 默认最大追踪 `(username, client_ip)` 登录限流条目数上限。
 pub const MAX_BRUTE_FORCE_TRACKED_KEYS: usize = 10_000;
+/// 默认单 IP 在注册时间窗内允许的最大注册请求次数。
+pub const DEFAULT_REGISTER_MAX_PER_WINDOW: usize = 10;
+/// 默认注册速率限制滑动时间窗长度（15 分钟）。
+pub const DEFAULT_REGISTER_WINDOW_SECS: i64 = 15 * 60;
+/// 注册速率限制器最多追踪的独立客户端 IP 数量上限。
+pub const MAX_REGISTER_TRACKED_IPS: usize = 10_000;
+
 const BRUTE_FORCE_FREE_ATTEMPTS: u32 = 5;
 const BRUTE_FORCE_BASE_LOCK_SECS: u64 = 15;
 const BRUTE_FORCE_MAX_LOCK_SECS: u64 = 900;
@@ -42,7 +52,7 @@ impl LimiterTable {
     }
 }
 
-/// 基于 `(username, client_ip)` 的内存登录防爆破指数退避限流器。
+/// 基于 `(username, client_ip)` 的内存登录/邀请码防爆破指数退避限流器。
 #[derive(Debug)]
 pub struct LoginRateLimiter {
     max_keys: usize,
@@ -78,7 +88,7 @@ impl LoginRateLimiter {
             .len()
     }
 
-    /// 核验指定 `(username, client_ip)` 当前是否允许尝试登录；处于锁定期返回 `TooManyRequests`。
+    /// 核验指定 `(subject, client_ip)` 当前是否允许尝试；处于锁定期返回 `TooManyRequests`。
     pub fn check_allowed(
         &self,
         username: &str,
@@ -106,7 +116,7 @@ impl LoginRateLimiter {
         Ok(())
     }
 
-    /// 记录一次登录失败并在达到免费阈值后施加指数退避锁定（15s → 30s → 60s … 上限 900s）。
+    /// 记录一次失败并在达到免费阈值后施加指数退避锁定（15s → 30s → 60s … 上限 900s）。
     ///
     /// 容量保护策略：
     /// 1. 表满且插入新键时，先清理所有已过锁定期且超出 30 分钟观察窗的条目；
@@ -140,11 +150,11 @@ impl LoginRateLimiter {
             let exponent = (entry.failures - BRUTE_FORCE_FREE_ATTEMPTS).min(10);
             let lock_secs = (BRUTE_FORCE_BASE_LOCK_SECS.saturating_mul(1u64 << exponent))
                 .min(BRUTE_FORCE_MAX_LOCK_SECS);
-            entry.locked_until = Some(now + chrono::TimeDelta::seconds(lock_secs as i64));
+            entry.locked_until = Some(now + TimeDelta::seconds(lock_secs as i64));
         }
     }
 
-    /// 登录成功后立即清除该组合的失败计数与锁定状态。
+    /// 认证或校验成功后立即清除该组合的失败计数与锁定状态。
     pub fn record_success(&self, username: &str, client_ip: &str) {
         let key = (username.to_ascii_lowercase(), client_ip.to_owned());
         let mut guard = self
@@ -155,12 +165,191 @@ impl LoginRateLimiter {
     }
 }
 
-/// 清理已过锁定期且超出 30 分钟观察窗的限流记录，防止长时间运行内存滞留。
+#[derive(Clone, Debug)]
+struct RegisterIpBucket {
+    timestamps: VecDeque<DateTime<Utc>>,
+    last_attempt_at: DateTime<Utc>,
+    last_access_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct RegisterTable {
+    buckets: HashMap<String, RegisterIpBucket>,
+    next_seq: u64,
+}
+
+impl RegisterTable {
+    /// 递增并返回单调序号，供注册限流桶执行确定性 LRU 单条淘汰。
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+}
+
+/// 基于单 `client_ip` 滑动时间窗的账号注册速率限制器，防开放注册 Argon2id CPU 洪泛与恶意灌库。
+#[derive(Debug)]
+pub struct RegisterRateLimiter {
+    max_per_window: usize,
+    window: TimeDelta,
+    max_keys: usize,
+    table: Mutex<RegisterTable>,
+}
+
+impl Default for RegisterRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegisterRateLimiter {
+    /// 创建默认配置（每 IP 每 15 分钟最多 10 次注册，最多追踪 10,000 个 IP）的注册限流器。
+    pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_REGISTER_MAX_PER_WINDOW,
+            DEFAULT_REGISTER_WINDOW_SECS,
+            MAX_REGISTER_TRACKED_IPS,
+        )
+    }
+
+    /// 使用自定义窗口上限、窗口时长（秒）与追踪容量构造注册限流器，便于边界与压测复用。
+    pub fn with_limits(max_per_window: usize, window_secs: i64, max_keys: usize) -> Self {
+        Self {
+            max_per_window: max_per_window.max(1),
+            window: TimeDelta::seconds(window_secs.max(1)),
+            max_keys: max_keys.max(1),
+            table: Mutex::new(RegisterTable::default()),
+        }
+    }
+
+    /// 返回当前内存中追踪的客户端 IP 桶数量。
+    pub fn tracked_len(&self) -> usize {
+        self.table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .buckets
+            .len()
+    }
+
+    /// 只读核验指定 `client_ip` 当前是否已触及注册窗口配额上限，不消耗配额。
+    pub fn check_allowed(&self, client_ip: &str, now: DateTime<Utc>) -> Result<(), ServerError> {
+        let mut guard = self
+            .table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cutoff = now - self.window;
+        if let Some(bucket) = guard.buckets.get_mut(client_ip) {
+            prune_bucket_timestamps(bucket, cutoff);
+            if bucket.timestamps.len() >= self.max_per_window {
+                let retry_after_secs = compute_retry_after_secs(bucket, now, self.window);
+                return Err(ServerError::TooManyRequests { retry_after_secs });
+            }
+        }
+        Ok(())
+    }
+
+    /// 核验并原子消耗一次单 `client_ip` 注册配额；超限时返回 `TooManyRequests` 与精确 `retry_after_secs`。
+    ///
+    /// 容量保护策略：达到 `max_keys` 时先清理全部已空桶，仍满时仅淘汰最旧单条 IP 记录，绝不全表清空。
+    pub fn check_and_record(&self, client_ip: &str, now: DateTime<Utc>) -> Result<(), ServerError> {
+        let mut guard = self
+            .table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cutoff = now - self.window;
+
+        if guard.buckets.len() >= self.max_keys && !guard.buckets.contains_key(client_ip) {
+            prune_stale_register_buckets(&mut guard.buckets, cutoff);
+            if guard.buckets.len() >= self.max_keys {
+                evict_one_oldest_register_bucket(&mut guard.buckets, self.max_per_window);
+            }
+        }
+
+        let seq = guard.bump_seq();
+        let bucket = guard
+            .buckets
+            .entry(client_ip.to_owned())
+            .or_insert_with(|| RegisterIpBucket {
+                timestamps: VecDeque::with_capacity(self.max_per_window),
+                last_attempt_at: now,
+                last_access_seq: seq,
+            });
+        prune_bucket_timestamps(bucket, cutoff);
+        if bucket.timestamps.len() >= self.max_per_window {
+            let retry_after_secs = compute_retry_after_secs(bucket, now, self.window);
+            return Err(ServerError::TooManyRequests { retry_after_secs });
+        }
+        bucket.timestamps.push_back(now);
+        bucket.last_attempt_at = now;
+        bucket.last_access_seq = seq;
+        Ok(())
+    }
+}
+
+/// 清理单个注册桶中早于滑动窗口边界的历史时间戳。
+fn prune_bucket_timestamps(bucket: &mut RegisterIpBucket, cutoff: DateTime<Utc>) {
+    while bucket.timestamps.front().is_some_and(|&ts| ts <= cutoff) {
+        bucket.timestamps.pop_front();
+    }
+}
+
+/// 计算距离当前桶释放最早一条窗口配额还需等待的秒数（至少返回 1 秒）。
+fn compute_retry_after_secs(
+    bucket: &RegisterIpBucket,
+    now: DateTime<Utc>,
+    window: TimeDelta,
+) -> u64 {
+    bucket
+        .timestamps
+        .front()
+        .map(|&oldest| {
+            let unlock_at = oldest + window;
+            unlock_at.signed_duration_since(now).num_seconds().max(1) as u64
+        })
+        .unwrap_or(1)
+}
+
+/// 清理所有滑动窗口已归零的注册限流桶。
+fn prune_stale_register_buckets(
+    buckets: &mut HashMap<String, RegisterIpBucket>,
+    cutoff: DateTime<Utc>,
+) {
+    buckets.retain(|_, bucket| {
+        prune_bucket_timestamps(bucket, cutoff);
+        !bucket.timestamps.is_empty()
+    });
+}
+
+/// 当注册限流桶表满时优先淘汰最旧的未满配额桶，避免攻击者用随机 IP 冲掉已被限流的洪泛源 IP。
+fn evict_one_oldest_register_bucket(
+    buckets: &mut HashMap<String, RegisterIpBucket>,
+    max_per_window: usize,
+) {
+    let victim_unthrottled = buckets
+        .iter()
+        .filter(|(_, bucket)| bucket.timestamps.len() < max_per_window)
+        .min_by_key(|(_, bucket)| (bucket.last_attempt_at, bucket.last_access_seq))
+        .map(|(ip, _)| ip.clone());
+
+    if let Some(victim) = victim_unthrottled {
+        buckets.remove(&victim);
+        return;
+    }
+
+    if let Some(victim) = buckets
+        .iter()
+        .min_by_key(|(_, bucket)| (bucket.last_attempt_at, bucket.last_access_seq))
+        .map(|(ip, _)| ip.clone())
+    {
+        buckets.remove(&victim);
+    }
+}
+
+/// 清理已过锁定期且超出 30 分钟观察窗的登录限流记录，防止长时间运行内存滞留。
 fn prune_stale_entries(
     entries: &mut HashMap<(String, String), LoginAttemptState>,
     now: DateTime<Utc>,
 ) {
-    let cutoff = now - chrono::TimeDelta::minutes(BRUTE_FORCE_WINDOW_MINUTES);
+    let cutoff = now - TimeDelta::minutes(BRUTE_FORCE_WINDOW_MINUTES);
     entries.retain(|_, state| is_actively_locked(state, now) || state.last_attempt_at > cutoff);
 }
 

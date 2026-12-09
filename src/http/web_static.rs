@@ -3,20 +3,22 @@
 //! 关键安全与浏览器兼容设计：
 //! - 支持显式 `--web-dir` 强校验（不存在即启动报错）与未配置时的按需探测（`./web` -> `../nndesk-web/dist`）；
 //! - 严格校验相对路径并比对 `canonicalize` 前缀，彻底阻断 `..`、反斜杠与符号链接目录穿越；
-//! - 为 `.wasm` / `.js` / `.webmanifest` 返回精准 MIME、`X-Content-Type-Options: nosniff` 与合理缓存头，
-//!   确保浏览器 `WebAssembly.instantiateStreaming` 与 PWA Service Worker 正常加载。
+//! - 为 `.wasm` / `.js` / `.webmanifest` 返回精准 MIME、`X-Content-Type-Options: nosniff`、`ETag` 缓存校验
+//!   （支持 `If-None-Match` 返回 `304 Not Modified`）与 `Referrer-Policy: no-referrer`；
+//! - 为 HTML 页面附加 `X-Frame-Options: DENY` 与兼容 `'wasm-unsafe-eval'` 的严格同源 CSP，防点击劫持与脚本注入。
 //!
 //! @author kongweiguang
 
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use axum::{
     body::Body,
     extract::{Path as AxumPath, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
 use tracing::info;
@@ -27,6 +29,8 @@ use crate::{error::ServerError, http::AppState};
 const MAX_WEB_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 /// 默认自动探测的 Web 静态目录候选顺序。
 const DEFAULT_WEB_DIR_CANDIDATES: &[&str] = &["./web", "../nndesk-web/dist"];
+/// HTML 响应统一使用的严格同源且兼容 WebAssembly 与 WebRTC/WebSocket 中继的 CSP 策略。
+pub const WEB_HTML_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https: http: wss: ws:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 /// 解析最终生效的 Web 静态根目录（经 `canonicalize` 规范化）。
 ///
@@ -89,14 +93,16 @@ pub async fn redirect_web_root(State(state): State<AppState>) -> Result<Response
 pub async fn serve_web_index(
     State(state): State<AppState>,
     method: Method,
+    headers: HeaderMap,
 ) -> Result<Response, ServerError> {
-    serve_relative_asset(&state, "index.html", method == Method::HEAD).await
+    serve_relative_asset(&state, "index.html", method == Method::HEAD, &headers).await
 }
 
 /// `GET/HEAD /web/{*path}`：安全解析并托管指定 Web 静态资源文件。
 pub async fn serve_web_asset(
     State(state): State<AppState>,
     method: Method,
+    headers: HeaderMap,
     AxumPath(rel_path): AxumPath<String>,
 ) -> Result<Response, ServerError> {
     let target = if rel_path.is_empty() || rel_path == "/" {
@@ -104,7 +110,7 @@ pub async fn serve_web_asset(
     } else {
         rel_path.as_str()
     };
-    serve_relative_asset(&state, target, method == Method::HEAD).await
+    serve_relative_asset(&state, target, method == Method::HEAD, &headers).await
 }
 
 /// 根据文件扩展名返回浏览器兼容的精确 `Content-Type`（严格满足 WASM/ESM/PWA 规范）。
@@ -153,11 +159,19 @@ pub fn cache_control_for_path(path: &Path) -> &'static str {
     }
 }
 
-/// 安全解析相对路径并在 `web_dir` 根目录边界内读取返回静态文件。
+/// 判断目标路径是否为需要附加防点击劫持与同源 CSP 头的 HTML 文档。
+fn is_html_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+/// 安全解析相对路径并在 `web_dir` 根目录边界内读取返回静态文件（含 `ETag` 304 协商与安全响应头）。
 async fn serve_relative_asset(
     state: &AppState,
     raw_rel: &str,
     head_only: bool,
+    req_headers: &HeaderMap,
 ) -> Result<Response, ServerError> {
     let Some(root) = state.web_dir.as_deref() else {
         return Err(ServerError::NotFound(
@@ -192,7 +206,34 @@ async fn serve_relative_asset(
 
     let mime = content_type_for_path(&canonical_target);
     let cache = cache_control_for_path(&canonical_target);
+    let is_html = is_html_path(&canonical_target);
     let content_len = meta.len();
+    let etag = compute_file_etag(&meta);
+
+    if let Some(etag_str) = etag.as_deref()
+        && if_none_match_hits(req_headers, etag_str)
+    {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, HeaderValue::from_static(cache))
+            .header(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            )
+            .header(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+        if let Ok(etag_val) = HeaderValue::from_str(etag_str) {
+            builder = builder.header(header::ETAG, etag_val);
+        }
+        if is_html {
+            builder = attach_html_security_headers(builder);
+        }
+        return builder
+            .body(Body::empty())
+            .map_err(|err| ServerError::Internal(format!("构造 304 响应失败：{err}")));
+    }
 
     let body = if head_only {
         Body::empty()
@@ -210,7 +251,19 @@ async fn serve_relative_asset(
         .header(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
         );
+    if let Some(etag_str) = etag.as_deref()
+        && let Ok(etag_val) = HeaderValue::from_str(etag_str)
+    {
+        builder = builder.header(header::ETAG, etag_val);
+    }
+    if is_html {
+        builder = attach_html_security_headers(builder);
+    }
     if let Ok(len_val) = HeaderValue::from_str(&content_len.to_string()) {
         builder = builder.header(header::CONTENT_LENGTH, len_val);
     }
@@ -218,6 +271,44 @@ async fn serve_relative_asset(
     builder
         .body(body)
         .map_err(|err| ServerError::Internal(format!("构造静态文件响应失败：{err}")))
+}
+
+/// 为 HTML 文档响应附加 `X-Frame-Options: DENY` 与兼容 WASM 的同源 `Content-Security-Policy`。
+fn attach_html_security_headers(
+    builder: axum::http::response::Builder,
+) -> axum::http::response::Builder {
+    builder
+        .header(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"))
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(WEB_HTML_CSP),
+        )
+}
+
+/// 基于文件字节数与修改时间戳生成稳定的弱比较兼容 `ETag`（无需读取全文件内容即可命中 304）。
+fn compute_file_etag(meta: &fs::Metadata) -> Option<String> {
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(format!(
+        "\"{:x}-{:x}-{:x}\"",
+        meta.len(),
+        modified.as_secs(),
+        modified.subsec_nanos()
+    ))
+}
+
+/// 按 RFC 9110 弱比较语义核对 `If-None-Match` 是否命中当前资源 `ETag`。
+fn if_none_match_hits(headers: &HeaderMap, current_etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let current_norm = current_etag.strip_prefix("W/").unwrap_or(current_etag);
+    raw.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        trimmed == "*" || trimmed.strip_prefix("W/").unwrap_or(trimmed) == current_norm
+    })
 }
 
 /// 严格净化相对路径：拒绝空字节、反斜杠、`..` 与根路径前缀，仅放行纯正常子路径段。

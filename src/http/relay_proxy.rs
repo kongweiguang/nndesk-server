@@ -3,6 +3,8 @@
 //! 设计目标：
 //! - 当服务部署在单一 HTTPS 域名反向代理后时，浏览器 `/web/`、`/api/v1/*` 与 `wss://<同域>/relay`
 //!   共享同一端口与源站，彻底消除 Mixed Content 与多端口暴露负担；
+//! - 复用 `ClientIp` 提取器在转发前彻底剥离不可信客户端伪造的 `X-Forwarded-For` / `X-Real-IP` / `Forwarded`
+//!   头，仅向上游写入经 `trusted_proxies` 校验后的真实客户端 IP；
 //! - 同时完整支持 `iroh 1.5` 客户端以主端口根地址（`/relay`、`/ping`、`/generate_204`）或 `/relay` 前缀
 //!   （`/relay/relay`、`/relay/ping`、`/relay/generate_204`）发起 WebSocket Upgrade 与 HTTP 延迟探测；
 //! - 保留原有独立 `--relay-bind :3340` 监听 100% 兼容桌面与移动端直连。
@@ -26,7 +28,10 @@ use hyper_util::rt::TokioIo;
 use tokio::{io::copy_bidirectional, net::TcpStream};
 use tracing::{debug, warn};
 
-use crate::{error::ServerError, http::AppState};
+use crate::{
+    error::ServerError,
+    http::{AppState, ClientIp},
+};
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,9 +59,44 @@ pub fn map_relay_upstream_path(incoming_path: &str, query: Option<&str>) -> Stri
     }
 }
 
+/// 纯函数：清洗待转发至上游 `iroh-relay` 的请求头，剥离不可信反代头并写入已校验 `client_ip`。
+///
+/// 设计原因：由于主端口代理以回环地址 `127.0.0.1` 连接内置 `iroh-relay`，若直接透传外部请求携带的
+/// `X-Forwarded-For` / `X-Real-IP` / `Forwarded`，上游可能误信伪造来源 IP；此处先统一剥离再覆盖为
+/// 经 `ClientIp`（受 `trusted_proxies` 保护）校验后的真实客户端 IP。
+pub fn sanitize_relay_proxy_headers(
+    incoming: &HeaderMap,
+    upstream_addr: SocketAddr,
+    client_ip: &str,
+    keep_upgrade_headers: bool,
+) -> HeaderMap {
+    let mut sanitized = HeaderMap::new();
+    for (name, value) in incoming {
+        if *name == HOST || is_forwarded_client_ip_header(name) {
+            continue;
+        }
+        if !keep_upgrade_headers && is_hop_by_hop_header(name) {
+            continue;
+        }
+        sanitized.append(name.clone(), value.clone());
+    }
+    if let Ok(host_val) = HeaderValue::from_str(&upstream_addr.to_string()) {
+        sanitized.insert(HOST, host_val);
+    }
+    if !client_ip.is_empty()
+        && client_ip != "unknown"
+        && let Ok(ip_val) = HeaderValue::from_str(client_ip)
+    {
+        sanitized.insert(HeaderName::from_static("x-forwarded-for"), ip_val.clone());
+        sanitized.insert(HeaderName::from_static("x-real-ip"), ip_val);
+    }
+    sanitized
+}
+
 /// Axum 处理入口：将 `/relay`、`/relay/*`、`/ping`、`/generate_204` 透明代理至本机内置 `iroh-relay`。
 pub async fn proxy_relay_request(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     req: Request,
 ) -> Result<Response, ServerError> {
     let Some(upstream_addr) = state.embedded_relay_proxy_addr else {
@@ -67,24 +107,29 @@ pub async fn proxy_relay_request(
 
     let is_upgrade = req.headers().contains_key(UPGRADE);
     if is_upgrade {
-        proxy_upgrade_request(upstream_addr, req).await
+        proxy_upgrade_request(upstream_addr, &client_ip, req).await
     } else {
-        proxy_http_request(upstream_addr, req).await
+        proxy_http_request(upstream_addr, &client_ip, req).await
     }
 }
 
 /// 代理 WebSocket Upgrade 请求（如 `GET /relay`），在收到上游 `101 Switching Protocols` 后建立双向裸字节隧道。
 async fn proxy_upgrade_request(
     upstream_addr: SocketAddr,
+    client_ip: &str,
     mut req: Request,
 ) -> Result<Response, ServerError> {
     let client_upgrade = hyper::upgrade::on(&mut req);
     let upstream_uri = build_upstream_uri(req.uri())?;
+    let sanitized_headers =
+        sanitize_relay_proxy_headers(req.headers(), upstream_addr, client_ip, true);
 
     let mut upstream_builder = hyper::Request::builder()
         .method(req.method().clone())
         .uri(upstream_uri);
-    copy_request_headers(req.headers(), upstream_addr, true, &mut upstream_builder);
+    if let Some(dst) = upstream_builder.headers_mut() {
+        *dst = sanitized_headers;
+    }
 
     let upstream_req = upstream_builder
         .body(Empty::<Bytes>::new())
@@ -141,6 +186,7 @@ async fn proxy_upgrade_request(
 /// 代理普通 HTTP 中继请求（如 `/ping`、`/generate_204` 或非升级探测请求）。
 async fn proxy_http_request(
     upstream_addr: SocketAddr,
+    client_ip: &str,
     req: Request,
 ) -> Result<Response, ServerError> {
     let (parts, body) = req.into_parts();
@@ -148,11 +194,15 @@ async fn proxy_http_request(
     let req_bytes = to_bytes(body, MAX_RELAY_PROXY_REQ_BYTES)
         .await
         .map_err(|err| ServerError::invalid_input("body", format!("读取代理请求体失败：{err}")))?;
+    let sanitized_headers =
+        sanitize_relay_proxy_headers(&parts.headers, upstream_addr, client_ip, false);
 
     let mut upstream_builder = hyper::Request::builder()
         .method(parts.method)
         .uri(upstream_uri);
-    copy_request_headers(&parts.headers, upstream_addr, false, &mut upstream_builder);
+    if let Some(dst) = upstream_builder.headers_mut() {
+        *dst = sanitized_headers;
+    }
 
     let upstream_req = upstream_builder
         .body(Full::new(req_bytes))
@@ -198,30 +248,6 @@ fn build_upstream_uri(incoming: &Uri) -> Result<Uri, ServerError> {
         .map_err(|err| ServerError::Relay(format!("生成中继上游 URI `{target}` 失败：{err}")))
 }
 
-/// 复制请求头至上游请求，保留 WebSocket 升级头并规范化 `Host` 头。
-fn copy_request_headers(
-    headers: &HeaderMap,
-    upstream_addr: SocketAddr,
-    keep_upgrade_headers: bool,
-    builder: &mut hyper::http::request::Builder,
-) {
-    let Some(dst) = builder.headers_mut() else {
-        return;
-    };
-    for (name, value) in headers {
-        if *name == HOST {
-            continue;
-        }
-        if !keep_upgrade_headers && is_hop_by_hop_header(name) {
-            continue;
-        }
-        dst.append(name.clone(), value.clone());
-    }
-    if let Ok(host_val) = HeaderValue::from_str(&upstream_addr.to_string()) {
-        dst.insert(HOST, host_val);
-    }
-}
-
 /// 收集有界长度的上游 HTTP 响应体并转换回 Axum `Response`。
 async fn collect_upstream_http_response(
     upstream_resp: hyper::Response<hyper::body::Incoming>,
@@ -244,6 +270,13 @@ async fn collect_upstream_http_response(
     builder
         .body(Body::from(body_bytes))
         .map_err(|err| ServerError::Relay(format!("构造中继代理 HTTP 响应失败：{err}")))
+}
+
+/// 判断请求头是否属于容易被直连客户端伪造的反代客户端来源头。
+fn is_forwarded_client_ip_header(name: &HeaderName) -> bool {
+    name.as_str().eq_ignore_ascii_case("x-forwarded-for")
+        || name.as_str().eq_ignore_ascii_case("x-real-ip")
+        || name.as_str().eq_ignore_ascii_case("forwarded")
 }
 
 /// 判断请求/响应头是否属于非升级场景应剥离的逐跳（hop-by-hop）头。

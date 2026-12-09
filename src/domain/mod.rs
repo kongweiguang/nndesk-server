@@ -8,7 +8,10 @@ mod net;
 mod rate_limiter;
 
 pub use net::{IpCidr, is_filtered_direct_ip, normalize_direct_addrs};
-pub use rate_limiter::{LoginRateLimiter, MAX_BRUTE_FORCE_TRACKED_KEYS};
+pub use rate_limiter::{
+    DEFAULT_REGISTER_MAX_PER_WINDOW, DEFAULT_REGISTER_WINDOW_SECS, LoginRateLimiter,
+    MAX_BRUTE_FORCE_TRACKED_KEYS, MAX_REGISTER_TRACKED_IPS, RegisterRateLimiter,
+};
 
 use std::time::Duration;
 

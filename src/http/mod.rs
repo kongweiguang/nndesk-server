@@ -20,7 +20,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequestParts, State},
-    http::{header::AUTHORIZATION, request::Parts},
+    http::{HeaderMap, header::AUTHORIZATION, request::Parts},
     middleware,
     routing::{any, get, patch, post},
 };
@@ -29,8 +29,9 @@ use serde::Serialize;
 
 use crate::{
     config::{RegistrationMode, ServerConfig},
-    domain::{LoginRateLimiter, SessionRecord, UserRecord},
+    domain::{LoginRateLimiter, RegisterRateLimiter, SessionRecord, UserRecord},
     error::ServerError,
+    http::client_ip::{PeerIp, derive_same_origin_relay_url, is_loopback_url_or_authority},
     security::{PasswordHashParams, hash_bearer_token},
     storage::SqliteStore,
 };
@@ -44,10 +45,12 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub store: SqliteStore,
     pub rate_limiter: Arc<LoginRateLimiter>,
+    pub register_limiter: Arc<RegisterRateLimiter>,
     pub password_params: PasswordHashParams,
     pub dummy_password_hash: Arc<String>,
     pub advertised_relay_url: Option<String>,
     pub embedded_relay_enabled: bool,
+    pub embedded_relay_bound_addr: Option<SocketAddr>,
     pub embedded_relay_proxy_addr: Option<SocketAddr>,
     pub relay_quic_port: Option<u16>,
     pub relay_quic_cert_pem: Arc<RwLock<Option<String>>>,
@@ -113,22 +116,57 @@ struct HealthResponse {
 }
 
 /// `GET /api/v1/health`：返回服务健康状态、版本、自发现中继地址、QAD UDP 端口/最新固定证书及注册策略。
-async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+///
+/// 同源中继推导规则：
+/// - 显式配置了 `--public-relay-url` 或禁用了内置中继时，始终原样返回 `advertised_relay_url`；
+/// - 未显式配置 `--public-relay-url` 且内置中继监听通配地址（`0.0.0.0` / `::`），或内置中继监听环回
+///   但客户端通过非环回 `Host` / 可信反代域名访问时，结合请求 `Host` 与可信 `X-Forwarded-Proto` 推导
+///   同源 `http(s)://<host>/relay`，避免对跨机客户端错误返回 `http://127.0.0.1:3340`。
+async fn health_handler(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+) -> Json<HealthResponse> {
     let mode: RegistrationMode = state.config.registration_mode;
     let relay_quic_cert_pem = state
         .relay_quic_cert_pem
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    let relay_url = resolve_health_relay_url(&state, peer_ip, &headers);
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
-        relay_url: state.advertised_relay_url.clone(),
+        relay_url,
         embedded_relay_enabled: state.embedded_relay_enabled,
         relay_quic_port: state.relay_quic_port,
         relay_quic_cert_pem,
         registration_mode: mode.as_str(),
     })
+}
+
+/// 根据显式配置、内置中继绑定形态及当前请求头决定 `/api/v1/health` 返回的 `relay_url`。
+fn resolve_health_relay_url(
+    state: &AppState,
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<String> {
+    if state.config.public_relay_url.is_some() || !state.embedded_relay_enabled {
+        return state.advertised_relay_url.clone();
+    }
+
+    let bound_ip = state
+        .embedded_relay_bound_addr
+        .map(|addr| addr.ip().to_canonical());
+    let derived = derive_same_origin_relay_url(peer_ip, headers, &state.config.trusted_proxies);
+
+    match (bound_ip, derived) {
+        (Some(ip), Some(url)) if ip.is_unspecified() => Some(url),
+        (Some(ip), Some(url)) if ip.is_loopback() && !is_loopback_url_or_authority(&url) => {
+            Some(url)
+        }
+        _ => state.advertised_relay_url.clone(),
+    }
 }
 
 /// 组装全部 `/api/v1/*`、`/web/*`、同源 `/relay` 路由，并附加受控 CORS 与安全请求体上限。

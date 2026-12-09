@@ -24,7 +24,7 @@ use tracing::{info, warn};
 
 use crate::{
     config::ServerConfig,
-    domain::LoginRateLimiter,
+    domain::{LoginRateLimiter, RegisterRateLimiter},
     error::ServerError,
     http::{AppState, build_router, web_static::resolve_effective_web_dir},
     relay::EmbeddedRelay,
@@ -95,10 +95,12 @@ impl RunningServer {
             config: Arc::new(config.clone()),
             store: store.clone(),
             rate_limiter: Arc::new(LoginRateLimiter::new()),
+            register_limiter: Arc::new(RegisterRateLimiter::new()),
             password_params: checked_params,
             dummy_password_hash,
             advertised_relay_url: advertised_relay_url.clone(),
             embedded_relay_enabled,
+            embedded_relay_bound_addr: relay_addr,
             embedded_relay_proxy_addr: relay_proxy_addr,
             relay_quic_port,
             relay_quic_cert_pem: shared_quic_cert_pem,

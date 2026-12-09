@@ -320,9 +320,9 @@
 
 ## 5. 零安装 Web 托管、同源 `/relay` 路由与反代/CORS 配置
 
-- **零安装 Web 主控端（`/web/`）**：通过 `--web-dir <PATH>` / `NNDESK_SERVER_WEB_DIR` / TOML `web_dir` 挂载静态产物（未显式配置时自动按序探测 `./web` 与 `../nndesk-web/dist`）。`GET /web` 永久重定向至 `/web/`；静态服务精确返回 `.wasm` (`application/wasm`)、`.js` (`text/javascript; charset=utf-8`)、`.webmanifest` (`application/manifest+json; charset=utf-8`) 与 `X-Content-Type-Options: nosniff`，并严防目录穿越。
-- **主 HTTP 端口同源 `/relay` 代理**：当内置 `iroh-relay` 启用时，主 HTTP 端口自动挂载 `/relay`、`/relay/*`（含 WebSocket Upgrade 与 `/relay/ping`、`/relay/generate_204`）及 `/ping`、`/generate_204`，支持在单一 HTTPS 域名下让 `/web/`、`/api/v1/*` 与 `wss://<同域>/relay` 同源零 Mixed Content，同时保留独立 `--relay-bind :3340` 100% 兼容桌面/移动端。
-- **可信反代真实 IP 提取**：通过 `--trusted-proxy <IP|CIDR>` / `NNDESK_SERVER_TRUSTED_PROXIES` / TOML `trusted_proxies` 指定可信反向代理网段；仅当 TCP 对端命中该列表时才从右向左剥离可信代理提取 `X-Forwarded-For`（或回退 `X-Real-IP`），否则忽略请求头防伪造绕过限流。
+- **零安装 Web 主控端（`/web/`）**：通过 `--web-dir <PATH>` / `NNDESK_SERVER_WEB_DIR` / TOML `web_dir` 挂载静态产物（未显式配置时自动按序探测 `./web` 与 `../nndesk-web/dist`）。`GET /web` 永久重定向至 `/web/`；静态服务精确返回 `.wasm` (`application/wasm`)、`.js` (`text/javascript; charset=utf-8`)、`.webmanifest` (`application/manifest+json; charset=utf-8`)、`ETag`（支持 `If-None-Match` 304 协商）、`X-Content-Type-Options: nosniff` 与 `Referrer-Policy: no-referrer`，对 HTML 页面额外下发 `X-Frame-Options: DENY` 与兼容 `'wasm-unsafe-eval'` 的同源 CSP，并严防目录穿越。
+- **主 HTTP 端口同源 `/relay` 代理**：当内置 `iroh-relay` 启用时，主 HTTP 端口自动挂载 `/relay`、`/relay/*`（含 WebSocket Upgrade 与 `/relay/ping`、`/relay/generate_204`）及 `/ping`、`/generate_204`，转发前剥离未授权客户端伪造的反代头并写入经 `trusted_proxies` 核验的真实客户端 IP；未显式配置 `--public-relay-url` 且中继监听通配地址时，`/api/v1/health` 自动结合请求 `Host` 与可信 `X-Forwarded-Proto` 推导同源 `http(s)://<host>/relay`，同时保留独立 `--relay-bind :3340` 100% 兼容桌面/移动端。
+- **注册与登录限流及可信反代**：`POST /api/v1/auth/register` 与 `/login` 统一经 `--trusted-proxy` 校验真实 `ClientIp`；`invite` 模式对错误邀请码施加指数退避防爆破，`open` 模式按单 IP 滑动窗口限流（默认每 15 分钟最多 10 次）防 Argon2id CPU 洪泛。
 - **受控 CORS**：通过 `--cors-allow-origin <ORIGIN|*>` / `NNDESK_SERVER_CORS_ALLOW_ORIGINS` / TOML `cors_allow_origins` 为独立静态 CDN 部署的 `nndesk-web` 放行 `/api/v1/*` 跨域与 `OPTIONS` 预检请求（默认关闭）。
 - **后台自维**：服务端启动及后台周期任务自动回收过期/已吊销 `sessions` 记录（每 15 分钟），并巡检自签名 QAD 证书剩余有效期（`< 7 天` 或已过期时自动重签并原子同步至 QUIC 服务端与 `/api/v1/health`）。
 

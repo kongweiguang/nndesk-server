@@ -16,6 +16,9 @@ use crate::{
     security::{constant_time_eq, hash_password, issue_bearer_token, verify_password},
 };
 
+/// 邀请码防爆破专用限流主体键；以下划线开头，不可能与合法用户名（必须以字母或数字开头）冲突。
+const INVITE_RATE_LIMIT_SUBJECT: &str = "__invite__";
+
 /// 账号注册请求载荷。
 #[derive(Debug, Deserialize)]
 pub struct RegisterRequest {
@@ -65,29 +68,45 @@ pub struct StatusOkResponse {
     pub status: &'static str,
 }
 
-/// `POST /api/v1/auth/register`：校验注册模式与邀请码，Argon2id 哈希密码并自动签发会话 Token。
+/// `POST /api/v1/auth/register`：校验注册模式、邀请码防爆破与单 IP 注册速率，Argon2id 哈希密码并签发 Token。
 pub async fn register(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<AuthResponse>), ServerError> {
+    let now = Utc::now();
     match state.config.registration_mode {
-        RegistrationMode::Open => {}
+        RegistrationMode::Open => {
+            state.register_limiter.check_allowed(&client_ip, now)?;
+        }
         RegistrationMode::Closed => {
             return Err(ServerError::Forbidden(
                 "当前服务器已关闭新账号注册".to_owned(),
             ));
         }
         RegistrationMode::Invite => {
+            state
+                .rate_limiter
+                .check_allowed(INVITE_RATE_LIMIT_SUBJECT, &client_ip, now)?;
             let expected = state.config.invite_code.as_deref().unwrap_or_default();
             let provided = payload.invite_code.as_deref().map(str::trim).unwrap_or("");
             if expected.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                state
+                    .rate_limiter
+                    .record_failure(INVITE_RATE_LIMIT_SUBJECT, &client_ip, now);
                 return Err(ServerError::Forbidden("邀请码无效或缺失".to_owned()));
             }
+            state
+                .rate_limiter
+                .record_success(INVITE_RATE_LIMIT_SUBJECT, &client_ip);
         }
     }
 
     let username = Username::parse(&payload.username)?;
     validate_password(&payload.password)?;
+
+    // 在进入昂贵的 Argon2id 哈希线程池前扣除单 IP 窗口配额，阻断并发注册 CPU 洪泛与恶意灌库。
+    state.register_limiter.check_and_record(&client_ip, now)?;
 
     let password_plain = Zeroizing::new(payload.password);
     let params = state.password_params;
@@ -95,7 +114,6 @@ pub async fn register(
         .await
         .map_err(|err| ServerError::Internal(format!("密码哈希后台任务异常：{err}")))??;
 
-    let now = Utc::now();
     let user = state
         .store
         .create_user(username.as_str().to_owned(), phc_hash.to_string(), now)

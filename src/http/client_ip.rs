@@ -1,10 +1,10 @@
-//! 反代可信客户端 IP 安全提取器。
+//! 反代可信客户端 IP 安全提取与同源中继 URL 推导模块。
 //!
 //! 安全边界：
 //! - 仅当直连 TCP 对端地址（`ConnectInfo<SocketAddr>`）命中 `trusted_proxies` CIDR 列表时，
-//!   才解析 `X-Forwarded-For` 或 `X-Real-IP` 请求头；
+//!   才解析 `X-Forwarded-For`、`X-Real-IP`、`X-Forwarded-Host` 与 `X-Forwarded-Proto` 请求头；
 //! - 解析 `X-Forwarded-For` 时严格**从右向左**剥离可信代理 IP 并取首个不可信 IP，
-//!   彻底防止直连或反代后端客户端伪造头部绕过登录防爆破限流。
+//!   彻底防止直连或反代后端客户端伪造头部绕过限流或污染健康检查返回的中继地址。
 //!
 //! @author kongweiguang
 
@@ -16,14 +16,35 @@ use std::{
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
-    http::{HeaderMap, request::Parts},
+    http::{HeaderMap, header::HOST, request::Parts},
 };
+use url::Url;
 
 use crate::{domain::IpCidr, http::AppState};
 
 /// 经可信代理边界校验后的客户端 IP 提取器（未注入 `ConnectInfo` 时回退为 `"unknown"`）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientIp(pub String);
+
+/// 底层 TCP 直连对端 IP 提取器（未注入 `ConnectInfo` 时返回 `None`，绝不因缺失扩展拒绝请求）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerIp(pub Option<IpAddr>);
+
+impl FromRequestParts<AppState> for PeerIp {
+    type Rejection = Infallible;
+
+    /// 从 Axum `ConnectInfo<SocketAddr>` 扩展中安全读取原始 TCP 对端 IP。
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip());
+        Ok(Self(peer_ip))
+    }
+}
 
 impl FromRequestParts<AppState> for ClientIp {
     type Rejection = Infallible;
@@ -40,6 +61,18 @@ impl FromRequestParts<AppState> for ClientIp {
         let resolved = resolve_client_ip(peer_ip, &parts.headers, &state.config.trusted_proxies);
         Ok(Self(resolved))
     }
+}
+
+/// 判断给定 TCP 对端 IP（经 IPv4-mapped IPv6 规范化）是否命中可信代理 CIDR 列表。
+pub fn is_trusted_proxy_peer(peer_ip: Option<IpAddr>, trusted_proxies: &[IpCidr]) -> bool {
+    let Some(raw_peer) = peer_ip else {
+        return false;
+    };
+    if trusted_proxies.is_empty() {
+        return false;
+    }
+    let peer = raw_peer.to_canonical();
+    is_trusted_proxy(peer, trusted_proxies)
 }
 
 /// 纯函数：根据 TCP 对端 IP、HTTP 请求头与可信代理 CIDR 列表推导不可伪造的客户端 IP 文本。
@@ -77,6 +110,105 @@ pub fn resolve_client_ip(
     }
 
     peer.to_string()
+}
+
+/// 根据当前请求 `Host` 与可信反代协议头（`X-Forwarded-Proto` / `X-Forwarded-Host`）推导同源 `/relay` 地址。
+///
+/// 安全约束：
+/// - 仅当 TCP 对端命中 `trusted_proxies` 时才采信 `X-Forwarded-Proto` 与 `X-Forwarded-Host`；
+/// - 对非可信直连请求仅读取 HTTP `Host` 头并固定使用 `http://`，严禁被未授权请求头劫持跳转协议或域名；
+/// - 严格校验 authority 不含路径、认证信息、空白或控制字符，防止头注入污染健康检查响应。
+pub fn derive_same_origin_relay_url(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpCidr],
+) -> Option<String> {
+    let trusted = is_trusted_proxy_peer(peer_ip, trusted_proxies);
+
+    let raw_host = if trusted {
+        first_csv_header_token(headers, "x-forwarded-host").or_else(|| {
+            headers
+                .get(HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+        })
+    } else {
+        headers
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    }?;
+
+    let authority = validate_http_authority(raw_host)?;
+    let scheme = if trusted {
+        match first_csv_header_token(headers, "x-forwarded-proto")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("https") => "https",
+            _ => "http",
+        }
+    } else {
+        "http"
+    };
+
+    Some(format!("{scheme}://{authority}/relay"))
+}
+
+/// 判断给定 `http(s)://<authority>/...` 或裸 `authority` 的主机名是否为环回地址（`localhost` / `127.x` / `::1`）。
+pub fn is_loopback_url_or_authority(value: &str) -> bool {
+    let parsed = if value.contains("://") {
+        Url::parse(value).ok()
+    } else {
+        Url::parse(&format!("http://{value}")).ok()
+    };
+    let Some(url) = parsed else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    IpAddr::from_str(bare)
+        .ok()
+        .is_some_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// 提取请求头中首个逗号分隔的非空片段，用于安全读取单值反代头（如 `X-Forwarded-Proto`）。
+fn first_csv_header_token<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// 校验 HTTP `Host` / `X-Forwarded-Host` 仅为合法的 `host[:port]` authority，不含路径、凭据或控制字符。
+fn validate_http_authority(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b',')
+        })
+    {
+        return None;
+    }
+    let parsed = Url::parse(&format!("http://{trimmed}")).ok()?;
+    if parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// 从全部 `X-Forwarded-For` 头中从右向左剥离可信代理并提取首个不可信客户端 IP。
