@@ -127,7 +127,7 @@ async fn register_open_mode_rate_limits_per_ip_and_preserves_throttled_bucket()
     // 窗口过期后配额自动恢复。
     limiter.check_and_record("198.51.100.1", t0 + TimeDelta::seconds(65))?;
 
-    // 2) HTTP 端到端验证：同一 IP 超过每窗口上限后返回 429，另一 IP 仍可正常注册。
+    // 2) HTTP 端到端验证：重名 409 不消耗单 IP 小时配额，仅真正创建新用户的请求计入配额；超过上限后返回 429。
     let dir = TempDir::new()?;
     let trusted: Vec<IpCidr> = vec!["127.0.0.1/32".parse()?];
     let server = RunningServer::start_with_password_params(
@@ -157,6 +157,22 @@ async fn register_open_mode_rate_limits_per_ip_and_preserves_throttled_bucket()
             .send()
             .await?;
         assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // 立即用刚注册的用户名重复提交，返回 409 Conflict 且不应耗掉后续正常新用户名的配额。
+        if idx == 0 {
+            for _ in 0..3 {
+                let dup = client
+                    .post(format!("{base}/api/v1/auth/register"))
+                    .header("x-forwarded-for", "198.51.100.10")
+                    .json(&json!({
+                        "username": "open_user_0",
+                        "password": "ValidPassword!123"
+                    }))
+                    .send()
+                    .await?;
+                assert_eq!(dup.status(), StatusCode::CONFLICT);
+            }
+        }
     }
 
     let throttled = client

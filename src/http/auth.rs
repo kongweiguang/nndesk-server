@@ -112,6 +112,18 @@ pub async fn register(
     let username = Username::parse(&payload.username)?;
     validate_password(&payload.password)?;
 
+    // 先检查单 IP 窗口是否已满，再做轻量索引重名预检：正常用户遇到 409 重名改名不消耗每小时注册配额，
+    // 只有即将进入昂贵 Argon2id 哈希与写库的有效新用户名才实际扣减单 IP 注册配额。
+    state.register_limiter.check_allowed(&client_ip, now)?;
+    if state
+        .store
+        .find_user_by_username(username.as_str().to_owned())
+        .await?
+        .is_some()
+    {
+        return Err(ServerError::Conflict("用户名已被占用".to_owned()));
+    }
+
     // 在进入昂贵的 Argon2id 哈希线程池前扣除单 IP 窗口配额，阻断并发注册 CPU 洪泛与恶意灌库。
     state.register_limiter.check_and_record(&client_ip, now)?;
 
