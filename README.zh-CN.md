@@ -1,6 +1,7 @@
 <!-- @author kongweiguang -->
 
 <div align="center">
+  <img src="docs/assets/nndesk-logo.svg" width="76" height="76" alt="nnDesk Server 图标" />
   <h1>nnDesk Server</h1>
   <p><strong><a href="https://github.com/kongweiguang/nndesk">nnDesk</a> 官方自托管单二进制服务端</strong></p>
   <p>零外置数据库 · 多端账号设备簿 · 内置 Iroh 1.5 中继与 QAD · 同源 Web 静态托管与 `/relay` 网关</p>

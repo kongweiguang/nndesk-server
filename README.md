@@ -1,6 +1,7 @@
 <!-- @author kongweiguang -->
 
 <div align="center">
+  <img src="docs/assets/nndesk-logo.svg" width="76" height="76" alt="nnDesk Server logo" />
   <h1>nnDesk Server</h1>
   <p><strong>Official Self-Hosted Single-Binary Server for <a href="https://github.com/kongweiguang/nndesk">nnDesk</a></strong></p>
   <p>Zero external databases · Multi-device directory · Embedded Iroh 1.5 relay &amp; QAD · Same-origin Web &amp; Relay gateway</p>

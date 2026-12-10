@@ -1,0 +1,31 @@
+<!-- @author kongweiguang -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="c2b-bg" x1="64" y1="6" x2="64" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EEF2F8"/>
+    </linearGradient>
+    <linearGradient id="c2b-main" x1="34" y1="28" x2="80" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E8BFF"/>
+      <stop offset="100%" stop-color="#0056E0"/>
+    </linearGradient>
+    <linearGradient id="c2b-bar" x1="28" y1="88" x2="94" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60B8FF"/>
+      <stop offset="100%" stop-color="#93D2FF"/>
+    </linearGradient>
+    <linearGradient id="c2b-dot" x1="84" y1="28" x2="98" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#007AFF"/>
+    </linearGradient>
+    <filter id="c2b-sh" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#0052CC" flood-opacity="0.18"/>
+    </filter>
+  </defs>
+  <path d="M64 6C101 6 122 27 122 64C122 101 101 122 64 122C27 122 6 101 6 64C6 27 27 6 64 6Z" fill="url(#c2b-bg)"/>
+  <path d="M64 7C100.3 7 121 27.7 121 64C121 100.3 100.3 121 64 121C27.7 121 7 100.3 7 64C7 27.7 27.7 7 64 7Z" stroke="#0F172A" stroke-opacity="0.08" stroke-width="1.5"/>
+  <g filter="url(#c2b-sh)">
+    <path d="M36 96C31.6 96 28 92.4 28 88C28 83.6 31.6 80 36 80H86C90.4 80 94 83.6 94 88C94 92.4 90.4 96 86 96H36Z" fill="url(#c2b-bar)"/>
+    <path d="M32 51C32 37.2 43.2 28 57.5 28C71.5 28 81 36.4 81 48.5C81 58.6 74.5 65.4 61.8 73.6L46.4 83.4C41.8 86.3 36.2 85.4 33.4 81.2C30.8 77.2 31.9 71.9 35.9 69.2L53.2 58C60.8 53 64 49.8 64 45.8C64 41.4 60.2 38.6 54.6 38.6C48.8 38.6 45 41.8 43.8 46.8C42.8 50.8 39 53.2 35.2 52.4C33.2 52 32 51.8 32 51Z" fill="url(#c2b-main)"/>
+    <circle cx="91" cy="37" r="9" fill="url(#c2b-dot)"/>
+  </g>
+</svg>
