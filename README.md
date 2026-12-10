@@ -3,7 +3,7 @@
 <div align="center">
   <h1>nnDesk Server</h1>
   <p><strong>Official Self-Hosted Single-Binary Server for <a href="https://github.com/kongweiguang/nndesk">nnDesk</a></strong></p>
-  <p>Zero external databases · Multi-device account directory · Embedded Iroh 1.5 encrypted relay &amp; UDP QAD NAT traversal</p>
+  <p>Zero external databases · Multi-device directory · Embedded Iroh 1.5 relay &amp; QAD · Same-origin Web &amp; Relay gateway</p>
   <p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
   <p>
     <a href="#core-capabilities">Core Capabilities</a> ·
@@ -19,9 +19,10 @@
 
 ## Core Capabilities
 
-- **Account Auth &amp; Hardened Security**: `Argon2id v19` password hashing, random 32-byte `nnds_` Bearer tokens (stored on disk only as `BLAKE3` digests), `(username, ip)` login brute-force backoff, and `open / closed / invite` registration modes.
-- **Multi-Device Directory &amp; Mobile Controller Trust**: Bundled SQLite (WAL + foreign keys + automatic schema v2 migrations) persists desktop hosts (`role = "host"`) and mobile controllers (`role = "controller"` for `android` / `ios`). Tracks online status via `heartbeat_ttl`, enforces strict cross-account isolation, distributes `controller_endpoint_ids` for same-account passwordless trust across `nnDesk` and `nnDesk Mobile`, and protects real hostnames from being overwritten by placeholder or short-hash names.
-- **Embedded Iroh 1.5 Relay &amp; UDP QAD NAT Traversal**: Serves both HTTP/WebSocket `/relay` (default TCP `:3340`) and QUIC/UDP Address Discovery (`UDP :7842`) to help peers behind NAT complete P2P hole-punching, falling back to private encrypted relaying when needed. Automatically generates and persists TLS certificates for bare-IP deployments with PEM certificate pinning.
+- **Account Auth &amp; Hardened Security**: `Argon2id v19` password hashing, random 32-byte `nnds_` Bearer tokens (stored only as `BLAKE3` digests with automatic expired/revoked session purge), namespaced rate limiters with IPv6 `/64` grouping for login &amp; registration (checking duplicate username `409` before deducting quota), `open / closed / invite` registration modes, trusted reverse-proxy CIDR matching (`--trusted-proxy`), and controlled CORS (`--cors-allow-origin`).
+- **Multi-Device Directory &amp; Cross-Client Trust**: Bundled SQLite (WAL + foreign keys + automatic schema v2 migrations) persists desktop hosts (`role = "host"`) and browser/mobile controllers (`role = "controller"`). Tracks online status via `heartbeat_ttl`, enforces strict cross-account isolation, distributes `controller_endpoint_ids` for passwordless same-account trust across `nnDesk`, `nnDesk Web`, and `nnDesk Mobile`, and protects real hostnames from placeholder overwrites.
+- **Same-Origin Web Hosting &amp; `/relay` Gateway**: Mounts the static [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) WASM bundle under `/web/` via `--web-dir` with strict security headers, `ETag / 304`, and `no-cache` asset hygiene, while reverse-proxying HTTP &amp; WebSocket `/relay` on the same port with forged proxy-header stripping — enabling single-domain HTTPS deployment with zero CORS friction.
+- **Embedded Iroh 1.5 Relay &amp; Hot-Rotating QAD TLS**: Serves both HTTP/WebSocket `/relay` (default TCP `:3340`) and QUIC/UDP Address Discovery (`UDP :7842`) for P2P hole-punching and encrypted relay fallback. Automatically generates, atomically persists (`0600`), and hot-rotates QAD TLS certificates with PEM pinning.
 - **End-to-End Zero-Trust Boundary**: All remote desktop video, audio, input, terminal, and file traffic flows directly between clients over Iroh QUIC (TLS 1.3) end-to-end encryption — the server and relay layer **can never decrypt** session payloads.
 
 > Clients only need the server URL: `GET /api/v1/health` automatically advertises `relay_url`, `relay_quic_port`, and the pinned `relay_quic_cert_pem`. See [docs/api.md](docs/api.md) for the complete HTTP/JSON API contract.
@@ -80,6 +81,10 @@ registration_mode = "invite"
 invite_code = "CHANGE-ME-SECRET"
 heartbeat_ttl_secs = 90
 session_ttl_secs = 2592000
+# Optional: host nnDesk Web static bundle at /web/ and harden proxy/CORS boundaries
+# web_dir = "./nndesk-web"
+# trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# cors_allow_origins = ["https://web.example.com"]
 ```
 
 <details>
@@ -99,6 +104,9 @@ session_ttl_secs = 2592000
 - `NNDESK_SERVER_INVITE_CODE`
 - `NNDESK_SERVER_HEARTBEAT_TTL_SECS`
 - `NNDESK_SERVER_SESSION_TTL_SECS`
+- `NNDESK_SERVER_TRUSTED_PROXIES`
+- `NNDESK_SERVER_WEB_DIR`
+- `NNDESK_SERVER_CORS_ALLOW_ORIGINS`
 
 </details>
 
@@ -165,9 +173,10 @@ cargo test --locked -- --nocapture
 | Repository | Description |
 | --- | --- |
 | [**kongweiguang/nndesk**](https://github.com/kongweiguang/nndesk) | Desktop client (controller + host) and headless service `nndesk-host` (Windows / macOS / Linux) |
+| [**kongweiguang/nndesk-web**](https://github.com/kongweiguang/nndesk-web) | Official zero-install browser controller (pure Rust/WASM + WebRTC P2P + WebCodecs hardware decode) |
 | [**kongweiguang/nndesk-mobile**](https://github.com/kongweiguang/nndesk-mobile) | Official native mobile controller client for Android (Jetpack Compose) &amp; iOS / iPadOS (SwiftUI) |
-| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | Single-binary self-hosted server with SQLite account/device sync, embedded Iroh 1.5 relay &amp; UDP QAD |
+| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | Single-binary self-hosted server with SQLite account/device sync, embedded Iroh 1.5 relay, UDP QAD &amp; `/web` hosting |
 
 ## License
 
-nnDesk Server is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE), [nnDesk](https://github.com/kongweiguang/nndesk), and [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile).
+nnDesk Server is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE), [nnDesk](https://github.com/kongweiguang/nndesk), [nnDesk Web](https://github.com/kongweiguang/nndesk-web), and [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile).

@@ -3,7 +3,7 @@
 <div align="center">
   <h1>nnDesk Server</h1>
   <p><strong><a href="https://github.com/kongweiguang/nndesk">nnDesk</a> 官方自托管单二进制服务端</strong></p>
-  <p>零外置数据库 · 多端账号设备簿 · 内置 Iroh 1.5 加密中继与 UDP QAD 打洞辅助</p>
+  <p>零外置数据库 · 多端账号设备簿 · 内置 Iroh 1.5 中继与 QAD · 同源 Web 静态托管与 `/relay` 网关</p>
   <p><a href="README.md">English</a> · <strong>简体中文</strong></p>
   <p>
     <a href="#核心能力">核心能力</a> ·
@@ -19,9 +19,10 @@
 
 ## 核心能力
 
-- **账号与安全认证**：`Argon2id v19` 密码哈希、随机 32 字节 `nnds_` Bearer Token（仅落盘 `BLAKE3` 摘要）、`(username, ip)` 登录防爆破退避，支持 `open / closed / invite` 三种注册模式。
-- **多端设备簿与移动端免密信任**：内置 SQLite（bundled WAL + 外键 + schema v2 自动迁移），同时支持桌面受控主机（`role = "host"`）与移动端主控设备（`role = "controller"`，`android` / `ios`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，下发 `controller_endpoint_ids` 实现 `nnDesk` 与 `nnDesk Mobile` 同账号免密信任，并防止占位名称或短哈希误覆盖真实主机名。
-- **内置 Iroh 1.5 中继与 UDP QAD 打洞**：同时提供 HTTP/WebSocket `/relay`（默认 TCP `:3340`）与 QUIC/UDP 地址发现（`UDP :7842`），协助跨 NAT 客户端完成 P2P 打洞，打不通时自动加密中继兜底；支持自动签发并持久化裸 IP 证书，客户端按 PEM 证书固定校验。
+- **账号与安全加固**：`Argon2id v19` 密码哈希、随机 32 字节 `nnds_` Bearer Token（仅落盘 `BLAKE3` 摘要并自动定期回收过期/吊销会话）、命名空间隔离与 IPv6 `/64` 归并的登录/注册防爆破限流（注册重名 `409` 前置校验免扣配额）、`open / closed / invite` 注册模式、可信反向代理 CIDR 白名单（`--trusted-proxy`）与受控 CORS（`--cors-allow-origin`）。
+- **多端设备簿与跨端免密信任**：内置 SQLite（bundled WAL + 外键 + schema v2 自动迁移），同时支持桌面受控主机（`role = "host"`）与移动端/浏览器主控设备（`role = "controller"`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，下发 `controller_endpoint_ids` 实现 `nnDesk`、`nnDesk Web` 与 `nnDesk Mobile` 同账号免密信任，并防止占位名称或短哈希覆盖真实主机名。
+- **同源 Web 托管与 `/relay` 代理网关**：通过 `--web-dir` 在 `/web/` 直接托管 [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) 静态 WASM 包（附严格安全头、`ETag / 304` 与防错配缓存控制），同时在主端口同源反代 `/relay` HTTP 与 WebSocket 流量并清洗伪造反代头，单域名单端口即可 HTTPS 开箱运行。
+- **内置 Iroh 1.5 中继与 QAD 证书热轮换**：同时提供 HTTP/WebSocket `/relay`（默认 TCP `:3340`）与 QUIC/UDP 地址发现（`UDP :7842`），协助跨 NAT 客户端完成 P2P 打洞与加密中继兜底；支持自动签发、`0600` 原子落盘并在线热轮换 QAD 证书，客户端按 PEM 证书固定校验。
 - **端到端零信任边界**：远程桌面的画面、音频、键鼠、终端与文件全程由客户端通过 Iroh QUIC（TLS 1.3）端到端加密，服务端与中继层**无法解密**任何内容。
 
 > 客户端只需填入服务端地址，即可通过 `GET /api/v1/health` 自动发现 `relay_url`、`relay_quic_port` 与固定证书 `relay_quic_cert_pem`。完整接口契约见 [docs/api.md](docs/api.md)。
@@ -80,6 +81,10 @@ registration_mode = "invite"
 invite_code = "CHANGE-ME-SECRET"
 heartbeat_ttl_secs = 90
 session_ttl_secs = 2592000
+# 可选：挂载 nnDesk Web 静态包至 /web/，并配置可信反代与受控 CORS
+# web_dir = "./nndesk-web"
+# trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# cors_allow_origins = ["https://web.example.com"]
 ```
 
 <details>
@@ -99,6 +104,9 @@ session_ttl_secs = 2592000
 - `NNDESK_SERVER_INVITE_CODE`
 - `NNDESK_SERVER_HEARTBEAT_TTL_SECS`
 - `NNDESK_SERVER_SESSION_TTL_SECS`
+- `NNDESK_SERVER_TRUSTED_PROXIES`
+- `NNDESK_SERVER_WEB_DIR`
+- `NNDESK_SERVER_CORS_ALLOW_ORIGINS`
 
 </details>
 
@@ -165,9 +173,10 @@ cargo test --locked -- --nocapture
 | 仓库 | 定位 |
 | --- | --- |
 | [**kongweiguang/nndesk**](https://github.com/kongweiguang/nndesk) | 桌面客户端（主控 + 被控）与无头被控服务 `nndesk-host`（Windows / macOS / Linux） |
+| [**kongweiguang/nndesk-web**](https://github.com/kongweiguang/nndesk-web) | 官方零安装浏览器纯主控端（纯 Rust/WASM + WebRTC P2P + WebCodecs 硬解） |
 | [**kongweiguang/nndesk-mobile**](https://github.com/kongweiguang/nndesk-mobile) | 官方原生移动端纯主控客户端（Android Jetpack Compose / iOS &amp; iPadOS SwiftUI） |
-| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | 单二进制自建服务端（SQLite 账号/多端设备簿、内置 Iroh 1.5 加密中继与 UDP QAD） |
+| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | 单二进制自建服务端（SQLite 账号/多端设备簿、内置 Iroh 1.5 加密中继、UDP QAD 与 `/web` 静态托管） |
 
 ## 开源协议
 
-nnDesk Server 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、桌面端 [nnDesk](https://github.com/kongweiguang/nndesk) 与移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)。
+nnDesk Server 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、桌面端 [nnDesk](https://github.com/kongweiguang/nndesk)、浏览器端 [nnDesk Web](https://github.com/kongweiguang/nndesk-web) 与移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)。
