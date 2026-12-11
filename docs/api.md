@@ -82,6 +82,7 @@
   "relay_url": "https://relay.example.com",
   "embedded_relay_enabled": true,
   "relay_quic_port": 7842,
+  "relay_stun_ports": [3478, 3479],
   "relay_quic_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
   "registration_mode": "open"
 }
@@ -94,10 +95,21 @@
 | `relay_url` | `string \| null` | 客户端应连接的自定义 Iroh Relay 地址；若禁用内置中继且未配置 `--public-relay-url` 则为 `null` |
 | `embedded_relay_enabled` | `bool` | 是否启用了内置 `iroh-relay` |
 | `relay_quic_port` | `u16 \| null` | 内置 QUIC 地址发现（QAD）实际监听的 UDP 端口（默认 `7842`）；禁用内置中继或 `--disable-relay-quic` 时为 `null` |
+| `relay_stun_ports` | `[u16, u16] \| null` | RFC 5389 STUN 实际绑定的 `[主端口, 备用端口]`。关闭内置 STUN 或中继、或任一端口绑定失败时为 `null`。客户端应兼容旧版服务端缺少此字段。 |
 | `relay_quic_cert_pem` | `string \| null` | 内置 QUIC QAD 服务公钥证书 PEM，供客户端通过 `CaTlsConfig::embedded().with_extra_roots(...)` 执行精确证书固定校验，支持裸 IP 自建部署安全完成 UDP 打洞探测 |
 | `registration_mode` | `string` | `"open"` \| `"closed"` \| `"invite"` |
 
 > **防火墙提示**：云服务器安全组/防火墙**必须放行 UDP 7842**（或自定义 `--relay-quic-bind` 端口），否则客户端无法通过自建服完成 QUIC 地址发现（QAD）与跨网 P2P UDP 打洞，只能退化为纯中继转发。
+
+双端口 STUN 默认监听 `0.0.0.0:3478` 和 `0.0.0.0:3479`。防火墙和安全组需放行 **UDP 3478、3479**，如使用 NAT 转发，请保持对外端口号与通告值一致。客户端可从同一 UDP 套接字向服务端同一 IP 的两个端口发送 Binding 请求，比较观察到的映射端口差值。两次观测本身不足以确认 NAT 类型或预测下次分配。
+
+| CLI 参数 | 环境变量 | TOML 字段 |
+| --- | --- | --- |
+| `--stun-bind` | `NNDESK_SERVER_STUN_BIND` | `stun_bind` |
+| `--stun-alt-bind` | `NNDESK_SERVER_STUN_ALT_BIND` | `stun_alt_bind` |
+| `--disable-embedded-stun` | `NNDESK_SERVER_DISABLE_EMBEDDED_STUN` | `disable_embedded_stun`（默认 `false`） |
+
+每个有效请求最多收到一个响应，包含 `XOR-MAPPED-ADDRESS` 和 `MAPPED-ADDRESS`。IPv4 响应固定为 44 字节，IPv6 为 68 字节，均大于最短的 20 字节请求。两个端口共用每个源 IP 每秒 20 次、突发 40 次的限额。
 
 ---
 

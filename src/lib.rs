@@ -10,6 +10,7 @@ pub mod relay;
 pub mod relay_tls;
 pub mod security;
 pub mod storage;
+pub mod stun;
 
 use std::{
     net::SocketAddr,
@@ -31,6 +32,7 @@ use crate::{
     relay_tls::QadCertRotator,
     security::{PasswordHashParams, build_dummy_password_hash},
     storage::SqliteStore,
+    stun::EmbeddedStun,
 };
 
 const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,6 +51,7 @@ pub struct RunningServer {
     embedded_relay_enabled: bool,
     web_dir: Option<PathBuf>,
     relay: EmbeddedRelay,
+    stun: EmbeddedStun,
     http_shutdown_tx: Option<oneshot::Sender<()>>,
     http_task: JoinHandle<Result<(), ServerError>>,
     maintenance_shutdown_tx: Option<oneshot::Sender<()>>,
@@ -62,6 +65,7 @@ impl RunningServer {
     }
 
     /// 使用指定 Argon2id 代价参数启动完整服务端（便于集成测试与自定义安全基线复用）。
+    /// 双端口发现独立降级，只有完整绑定后才进入 HTTP 发现响应。
     pub async fn start_with_password_params(
         config: ServerConfig,
         password_params: PasswordHashParams,
@@ -91,23 +95,6 @@ impl RunningServer {
         let embedded_relay_enabled = relay.is_embedded_enabled();
         let relay_quic_port = relay_quic_addr.map(|addr| addr.port());
 
-        let state = AppState {
-            config: Arc::new(config.clone()),
-            store: store.clone(),
-            rate_limiter: Arc::new(LoginRateLimiter::new()),
-            register_limiter: Arc::new(RegisterRateLimiter::new()),
-            password_params: checked_params,
-            dummy_password_hash,
-            advertised_relay_url: advertised_relay_url.clone(),
-            embedded_relay_enabled,
-            embedded_relay_bound_addr: relay_addr,
-            embedded_relay_proxy_addr: relay_proxy_addr,
-            relay_quic_port,
-            relay_quic_cert_pem: shared_quic_cert_pem,
-            web_dir: effective_web_dir.clone().map(Arc::new),
-        };
-        let router = build_router(state);
-
         let listener = match TcpListener::bind(config.bind).await {
             Ok(listener) => listener,
             Err(err) => {
@@ -129,6 +116,23 @@ impl RunningServer {
             }
         };
 
+        let stun = EmbeddedStun::start(&config).await;
+        let router = build_router(AppState {
+            config: Arc::new(config.clone()),
+            store: store.clone(),
+            rate_limiter: Arc::new(LoginRateLimiter::new()),
+            register_limiter: Arc::new(RegisterRateLimiter::new()),
+            password_params: checked_params,
+            dummy_password_hash,
+            advertised_relay_url: advertised_relay_url.clone(),
+            embedded_relay_enabled,
+            embedded_relay_bound_addr: relay_addr,
+            embedded_relay_proxy_addr: relay_proxy_addr,
+            relay_quic_port,
+            relay_stun_ports: stun.ports(),
+            relay_quic_cert_pem: shared_quic_cert_pem,
+            web_dir: effective_web_dir.clone().map(Arc::new),
+        });
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let http_task = tokio::spawn(async move {
             axum::serve(
@@ -150,6 +154,7 @@ impl RunningServer {
             http_bind = %http_addr,
             relay_bind = ?relay_addr,
             relay_quic_bind = ?relay_quic_addr,
+            relay_stun_ports = ?stun.ports(),
             relay_url = ?advertised_relay_url,
             web_dir = ?effective_web_dir,
             trusted_proxy_count = config.trusted_proxies.len(),
@@ -166,6 +171,7 @@ impl RunningServer {
             embedded_relay_enabled,
             web_dir: effective_web_dir,
             relay,
+            stun,
             http_shutdown_tx: Some(shutdown_tx),
             http_task,
             maintenance_shutdown_tx: Some(maint_shutdown_tx),
@@ -219,6 +225,7 @@ impl RunningServer {
     }
 
     /// 在有界超时内依次优雅停止后台维护任务、HTTP 服务与内置 Iroh Relay，释放全部监听端口与任务。
+    /// 先停止对外发布端口，再回收 STUN 套接字。
     pub async fn shutdown(mut self) -> Result<(), ServerError> {
         if let Some(tx) = self.maintenance_shutdown_tx.take() {
             let _ = tx.send(());
@@ -247,6 +254,7 @@ impl RunningServer {
                 Ok(())
             }
         };
+        self.stun.shutdown().await;
         self.relay.shutdown().await;
         http_result
     }

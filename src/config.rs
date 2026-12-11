@@ -93,6 +93,18 @@ pub struct CliArgs {
     #[arg(long, env = "NNDESK_SERVER_RELAY_QUIC_BIND")]
     pub relay_quic_bind: Option<SocketAddr>,
 
+    /// STUN 主 UDP 地址，端口 0 由系统分配。
+    #[arg(long, env = "NNDESK_SERVER_STUN_BIND")]
+    pub stun_bind: Option<SocketAddr>,
+
+    /// STUN 备用 UDP 地址，用于比较同一客户端的两次映射。
+    #[arg(long, env = "NNDESK_SERVER_STUN_ALT_BIND")]
+    pub stun_alt_bind: Option<SocketAddr>,
+
+    /// 关闭两个 STUN 监听端口。
+    #[arg(long, env = "NNDESK_SERVER_DISABLE_EMBEDDED_STUN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub disable_embedded_stun: Option<bool>,
+
     /// 禁用内置 Iroh Relay 的 QUIC/UDP 地址发现（QAD）服务。
     #[arg(
         long,
@@ -150,6 +162,9 @@ pub struct CliArgs {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    pub stun_bind: Option<SocketAddr>,
+    pub stun_alt_bind: Option<SocketAddr>,
+    pub disable_embedded_stun: Option<bool>,
     pub bind: Option<SocketAddr>,
     pub data_dir: Option<PathBuf>,
     pub relay_bind: Option<SocketAddr>,
@@ -171,6 +186,9 @@ pub struct FileConfig {
 /// 经合并与校验后的最终服务端不可变运行配置。
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
+    pub stun_bind: SocketAddr,
+    pub stun_alt_bind: SocketAddr,
+    pub disable_embedded_stun: bool,
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
     pub relay_bind: SocketAddr,
@@ -190,12 +208,15 @@ pub struct ServerConfig {
 }
 
 impl Default for ServerConfig {
-    /// 返回默认开发/快速启动配置（开放注册、内置中继含 UDP 7842 QAD、90s 心跳超时）。
+    /// 默认开启内置发现服务，使客户端可从健康接口取得可用端口。
     fn default() -> Self {
         Self {
             bind: SocketAddr::from(([0, 0, 0, 0], 21116)),
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             relay_bind: SocketAddr::from(([0, 0, 0, 0], 3340)),
+            stun_bind: SocketAddr::from(([0, 0, 0, 0], 3478)),
+            stun_alt_bind: SocketAddr::from(([0, 0, 0, 0], 3479)),
+            disable_embedded_stun: false,
             public_relay_url: None,
             disable_embedded_relay: false,
             relay_quic_bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_RELAY_QUIC_PORT)),
@@ -214,7 +235,7 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    /// 合并 CLI 参数、环境变量与可选 TOML 文件并执行全量合法性校验。
+    /// 合并 CLI、环境变量和 TOML 后统一校验，使跨来源配置遵循同一组约束。
     pub fn from_cli(cli: CliArgs) -> Result<Self, ServerError> {
         let file_cfg = match cli.config {
             Some(ref path) => load_file_config(path)?,
@@ -279,6 +300,18 @@ impl ServerConfig {
         let cors_allow_origins = normalize_cors_allow_origins(&raw_cors)?;
 
         let config = Self {
+            stun_bind: cli
+                .stun_bind
+                .or(file_cfg.stun_bind)
+                .unwrap_or(defaults.stun_bind),
+            stun_alt_bind: cli
+                .stun_alt_bind
+                .or(file_cfg.stun_alt_bind)
+                .unwrap_or(defaults.stun_alt_bind),
+            disable_embedded_stun: cli
+                .disable_embedded_stun
+                .or(file_cfg.disable_embedded_stun)
+                .unwrap_or(false),
             bind,
             data_dir,
             relay_bind,
@@ -300,8 +333,17 @@ impl ServerConfig {
         Ok(config)
     }
 
-    /// 校验配置不变量：包括 `public_relay_url` 格式、TLS 证书密钥成对、`invite` 邀请码及 TTL 范围。
+    /// 提前拒绝互斥配置，保留双端口 0 供系统分别分配空闲端口。
     pub fn validate(&self) -> Result<(), ServerError> {
+        if !self.disable_embedded_stun
+            && !self.disable_embedded_relay
+            && self.stun_bind.port() != 0
+            && self.stun_bind == self.stun_alt_bind
+        {
+            return Err(ServerError::Config(
+                "--stun-bind 与 --stun-alt-bind 不能使用相同的固定地址".to_owned(),
+            ));
+        }
         if let Some(raw_url) = &self.public_relay_url {
             validate_relay_url_str(raw_url)?;
         }

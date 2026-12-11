@@ -122,6 +122,7 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         embedded_relay_bound_addr: Some(mock_upstream_addr),
         embedded_relay_proxy_addr: Some(mock_upstream_addr),
         relay_quic_port: None,
+        relay_stun_ports: None,
         relay_quic_cert_pem: Arc::new(RwLock::new(None)),
         web_dir: None,
     };
@@ -151,6 +152,7 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         embedded_relay_bound_addr: Some(mock_upstream_addr),
         embedded_relay_proxy_addr: Some(mock_upstream_addr),
         relay_quic_port: None,
+        relay_stun_ports: None,
         relay_quic_cert_pem: Arc::new(RwLock::new(None)),
         web_dir: None,
     };

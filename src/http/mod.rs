@@ -53,6 +53,7 @@ pub struct AppState {
     pub embedded_relay_bound_addr: Option<SocketAddr>,
     pub embedded_relay_proxy_addr: Option<SocketAddr>,
     pub relay_quic_port: Option<u16>,
+    pub relay_stun_ports: Option<[u16; 2]>,
     pub relay_quic_cert_pem: Arc<RwLock<Option<String>>>,
     pub web_dir: Option<Arc<PathBuf>>,
 }
@@ -111,12 +112,14 @@ struct HealthResponse {
     relay_url: Option<String>,
     embedded_relay_enabled: bool,
     relay_quic_port: Option<u16>,
+    pub relay_stun_ports: Option<[u16; 2]>,
     relay_quic_cert_pem: Option<String>,
     registration_mode: &'static str,
 }
 
 /// `GET /api/v1/health`：返回服务健康状态、版本、自发现中继地址、QAD UDP 端口/最新固定证书及注册策略。
 ///
+/// 双端口 STUN 仅发布已成功绑定的一对端口。缺失时保持其他发现字段可用。
 /// 同源中继推导规则：
 /// - 显式配置了 `--public-relay-url` 或禁用了内置中继时，始终原样返回 `advertised_relay_url`；
 /// - 未显式配置 `--public-relay-url` 且内置中继监听通配地址（`0.0.0.0` / `::`），或内置中继监听环回
@@ -140,6 +143,7 @@ async fn health_handler(
         relay_url,
         embedded_relay_enabled: state.embedded_relay_enabled,
         relay_quic_port: state.relay_quic_port,
+        relay_stun_ports: state.relay_stun_ports,
         relay_quic_cert_pem,
         registration_mode: mode.as_str(),
     })
