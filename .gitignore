@@ -16,6 +16,10 @@
 *.sw?
 *.tmp
 .DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+.worktrees/
 
 # 编辑器与环境文件
 .vscode/*

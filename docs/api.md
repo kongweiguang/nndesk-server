@@ -1,7 +1,7 @@
 <!-- @author kongweiguang -->
 # NNDesk Server HTTP/JSON API 对接文档（v1，向后兼容移动端扩展）
 
-本文档面向 `nndesk-desktop` / `nndesk-host` / `nndesk-mobile` 客户端开发与联调，自包含全部接口路径、认证规范、受控主机（`host`）与纯主控端（`controller`）角色模型、请求/响应字段语义、错误码与联调步骤，无需阅读服务端源码即可直接对接。
+本文档面向 `nndesk-desktop` / `nndesk-host` / `nndesk-mobile` / `nndesk-web` 客户端开发与联调，自包含全部接口路径、认证规范、受控主机（`host`）与纯主控端（`controller`）角色模型、请求/响应字段语义、错误码与联调步骤，无需阅读服务端源码即可直接对接。
 
 ## 1. 职责与前置约定
 
@@ -22,14 +22,14 @@
 5. 调用 `GET /api/v1/devices` 拉取名下受控主机列表 `devices`（用于渲染本地设备簿），并读取响应顶层 `controller_endpoint_ids` 与 `devices[*].endpoint_id` 一并合成「同账号免 PIN 控制」`trusted_peers` 白名单。
 6. 退出登录时调用 `POST /api/v1/auth/logout` 吊销当前会话令牌并清理本地缓存。
 
-### 2.2 移动端纯主控端（`nndesk-mobile`，`role = "controller"`）
+### 2.2 移动端与 Web 纯主控端（`nndesk-mobile` / `nndesk-web`，`role = "controller"`）
 
-1. 探测 `GET /api/v1/health` 并登录获取移动端独立会话 `token`。
-2. 调用 `POST /api/v1/devices/register` 上报手机持久 `endpoint_id`、`os: "android" | "ios"`、`role: "controller"`（未传 `role` 时服务端自动推导为 `"controller"`；若连接未升级的旧版 `v0.1.0` 服务端遇到 `400 invalid_input`，移动端可降级进入仅口令/PIN 辅助模式，仍正常拉取电脑列表）。
-3. 调用 `GET /api/v1/devices` 拉取「我的电脑」列表：默认响应仅返回 `role == "host"` 的受控桌面主机，天然不含手机自身或其他平板节点，可直接按 `online` 与 `favorite` 渲染。
-4. **退出登录 / 解绑吊销顺序（安全必守）**：
-   - **第 1 步（令牌有效期内）**：先调用 `DELETE /api/v1/devices/{mobile_endpoint_id}` 立即从服务端移除该 `controller` 节点，使其立刻从同账号 `controller_endpoint_ids` 免密白名单中剔除（阻断已退出或丢失手机继续免 PIN 接入电脑的风险）；
-   - **第 2 步**：再调用 `POST /api/v1/auth/logout` 吊销当前手机的 Bearer 会话令牌，最后清除本地加密凭据。
+1. 探测 `GET /api/v1/health` 并登录获取移动端或浏览器端独立会话 `token`。
+2. 调用 `POST /api/v1/devices/register` 上报客户端持久 `endpoint_id` 与 `role: "controller"`（移动端 `os: "android" | "ios"` 可省略 `role` 由服务端自动推导为 `"controller"`；`nndesk-web` 应显式传入 `role: "controller"` 及 `client_kind: "web"`。若连接未升级的旧版 `v0.1.0` 服务端遇到 `400 invalid_input`，移动端可降级进入仅口令/PIN 辅助模式，仍正常拉取电脑列表）。
+3. 调用 `GET /api/v1/devices` 拉取「我的电脑」列表：默认响应仅返回 `role == "host"` 的受控桌面主机，天然不含手机/浏览器自身或其他主控节点，可直接按 `online` 与 `favorite` 渲染。
+4. **退出登录 / 解绑吊销顺序（安全必守，`nndesk-mobile` 与 `nndesk-web` 同样适用）**：
+   - **第 1 步（令牌有效期内）**：先调用 `DELETE /api/v1/devices/{endpoint_id}` 立即从服务端移除该 `controller` 节点，使其立刻从同账号 `controller_endpoint_ids` 免密白名单中剔除（阻断已退出浏览器会话或丢失手机继续免 PIN 接入电脑的风险）；
+   - **第 2 步**：再调用 `POST /api/v1/auth/logout` 吊销当前会话的 Bearer 令牌，最后清除本地凭据或浏览器缓存。
    > 注意：切勿先调用 `logout` 再调用 `DELETE`，否则令牌在 `logout` 后立即失效（`401`），会导致解绑请求被拒绝。
 
 ## 3. 统一错误格式与状态码
@@ -102,7 +102,7 @@
 ```json
 {
   "status": "ok",
-  "version": "0.1.9",
+  "version": "0.1.11",
   "relay_url": "https://relay.example.com",
   "embedded_relay_enabled": true,
   "relay_quic_port": 7842,
@@ -444,4 +444,4 @@ curl.exe -s -X POST http://127.0.0.1:21116/api/v1/auth/register `
   -d '{"username":"demo","password":"DemoPassword!123"}'
 ```
 
-> 本接口文档中全部接口、SQLite `v1 -> v3` 平滑迁移、防爆破容量淘汰保护、时序侧信道防护、可信反代 IP 提取、Fake-IP 清洗、过期会话回收、QAD 证书热轮换、`/web/` WASM MIME 托管、同端口 `/relay` 代理与受控 CORS 均已由 `tests/` 全套集成测试实测覆盖。
+> 本接口文档中全部接口、SQLite 规范化 Schema v1（`PRAGMA user_version`）、WAL 读写并发、索引加速会话回收、防爆破容量淘汰保护、时序侧信道防护、可信反代 IP 提取、Fake-IP 清洗、QAD 证书热轮换、`/web/` WASM MIME 托管、同端口 `/relay` 代理与受控 CORS 均已由 `tests/` 全套集成测试实测覆盖。

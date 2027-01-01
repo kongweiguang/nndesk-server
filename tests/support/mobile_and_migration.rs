@@ -1,4 +1,4 @@
-//! SQLite `v1 -> v3` 旧库平滑迁移、移动端 `Controller` 默认列表零污染隔离、
+//! SQLite 规范化 Schema v1 初始化与 `CHECK` 约束、移动端 `Controller` 默认列表零污染隔离、
 //! `controller_endpoint_ids` 免密白名单与退出 `DELETE` 吊销闭环集成测试。
 //!
 //! @author kongweiguang
@@ -14,96 +14,15 @@ use tempfile::TempDir;
 
 use super::{start_test_server, test_http_client};
 
-/// 构造真实的历史 `v1` 版 SQLite 数据库（`devices` 表不含 `role` 列），预置存量账号、会话与桌面设备，
-/// 验证连续升级至 `v3` 后零数据丢失、迁移可重复打开且拒绝更高未来版本。
+/// 验证规范化 Schema v1 通过 `PRAGMA user_version = 1` 幂等初始化，
+/// 包含 `unbound_hosts` 表、会话清理索引及 `CHECK` 约束，并拒绝高于当前版本的未来 `user_version`。
 #[tokio::test]
-async fn sqlite_v1_to_v3_migration_preserves_legacy_devices_and_is_idempotent()
+async fn sqlite_canonical_schema_v1_initializes_idempotently_with_checks()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
     let db_path = dir.path().join("nndesk-server.db");
-    let legacy_token = "nnds_legacy_v1_valid_session_token_0123456789abcdef";
-    let legacy_token_hash = hash_bearer_token(legacy_token);
-    let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let expires_str = (now + chrono::TimeDelta::hours(2)).to_rfc3339();
 
-    // 1) 严格按照 v1 历史 DDL（无 role 列）手工创建旧生产库并写入存量业务数据。
-    {
-        let conn = Connection::open(&db_path)?;
-        conn.execute_batch(
-            "CREATE TABLE schema_migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL
-            );
-            CREATE TABLE users (
-                id TEXT PRIMARY KEY,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                disabled INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE sessions (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                token_hash TEXT NOT NULL UNIQUE,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                revoked_at TEXT
-            );
-            CREATE TABLE devices (
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                endpoint_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                os TEXT NOT NULL,
-                favorite INTEGER NOT NULL DEFAULT 0,
-                wol_mac TEXT,
-                wol_broadcast TEXT,
-                relay_url TEXT,
-                direct_addrs_json TEXT NOT NULL DEFAULT '[]',
-                last_seen_at TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, endpoint_id)
-            );",
-        )?;
-        conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            params![now_str],
-        )?;
-        conn.execute(
-            "INSERT INTO users (id, username, password_hash, created_at, disabled)
-             VALUES ('u-legacy-1', 'legacy_admin', '$argon2id$v=19$m=1024,t=1,p=1$c2FsdHNhbHQ$aGFzaGhhc2g', ?1, 0)",
-            params![now_str],
-        )?;
-        conn.execute(
-            "INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, revoked_at)
-             VALUES ('s-legacy-1', 'u-legacy-1', ?1, ?2, ?3, NULL)",
-            params![legacy_token_hash, now_str, expires_str],
-        )?;
-        conn.execute(
-            "INSERT INTO devices (
-                user_id, endpoint_id, name, os, favorite, wol_mac, wol_broadcast,
-                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
-             ) VALUES (
-                'u-legacy-1', '11111111111111111111111111111111', '办公室台式机', 'windows',
-                1, 'AA:BB:CC:DD:EE:01', '192.168.10.255',
-                'https://relay.selfhosted.example', '[\"192.168.10.8:21118\"]', ?1, ?1, ?1
-             )",
-            params![now_str],
-        )?;
-        conn.execute(
-            "INSERT INTO devices (
-                user_id, endpoint_id, name, os, favorite, wol_mac, wol_broadcast,
-                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
-             ) VALUES (
-                'u-legacy-1', '22222222222222222222222222222222', 'MacBook Pro', 'macos',
-                0, NULL, NULL, NULL, '[]', ?1, ?1, ?1
-             )",
-            params![now_str],
-        )?;
-    }
-
-    // 2) 连续两次打开 SqliteStore 验证 v1 -> v2 -> v3 自动迁移与重入幂等性。
+    // 1) 连续两次打开 SqliteStore 验证 Schema v1 初始化与重入幂等性。
     let _store_first = SqliteStore::open(&db_path)?;
     drop(_store_first);
     let _store_second = SqliteStore::open(&db_path)?;
@@ -111,227 +30,158 @@ async fn sqlite_v1_to_v3_migration_preserves_legacy_devices_and_is_idempotent()
 
     {
         let conn = Connection::open(&db_path)?;
-        let max_ver: i64 =
-            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                r.get(0)
-            })?;
-        assert_eq!(max_ver, 3, "迁移后 schema_migrations 最高版本必须升至 3");
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(user_version, 1, "初始化后 PRAGMA user_version 必须为 1");
+
+        let has_legacy_table: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            has_legacy_table, 0,
+            "规范化 Schema v1 不再创建旧 schema_migrations 表"
+        );
+
+        let has_unbound_hosts: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unbound_hosts')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(has_unbound_hosts, 1);
+
         let columns: Vec<String> = {
             let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('devices')")?;
             stmt.query_map([], |row| row.get(0))?
                 .collect::<Result<_, _>>()?
         };
-        for column in ["wol_port", "host_endpoint_id", "client_kind"] {
+        for column in ["role", "wol_port", "host_endpoint_id", "client_kind"] {
             assert!(columns.iter().any(|name| name == column));
-            let not_null: i64 = conn.query_row(
-                "SELECT \"notnull\" FROM pragma_table_info('devices') WHERE name = ?1",
-                params![column],
+        }
+
+        for index_name in [
+            "idx_sessions_user_id",
+            "idx_sessions_expires_at",
+            "idx_sessions_revoked_at",
+            "idx_devices_user_last_seen",
+        ] {
+            let exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                params![index_name],
                 |row| row.get(0),
             )?;
-            assert_eq!(not_null, 0, "v3 新增列 {column} 必须允许 NULL");
+            assert_eq!(exists, 1, "缺少必需索引 {index_name}");
         }
-        let has_unbound_hosts: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unbound_hosts')",
+
+        // 校验 CHECK 约束拦截非法布尔值与未知角色。
+        assert!(
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, created_at, disabled)
+                 VALUES ('u-bad', 'bad_user', 'hash', '2026-12-01T00:00:00.000000000Z', 2)",
+                [],
+            )
+            .is_err(),
+            "users.disabled CHECK 必须拒绝 0/1 以外的值"
+        );
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, created_at, disabled)
+             VALUES ('u-ok', 'ok_user', 'hash', '2026-12-01T00:00:00.000000000Z', 0)",
             [],
-            |row| row.get(0),
         )?;
-        assert_eq!(has_unbound_hosts, 1);
+        assert!(
+            conn.execute(
+                "INSERT INTO devices (
+                    user_id, endpoint_id, name, os, role, favorite,
+                    last_seen_at, created_at, updated_at
+                 ) VALUES (
+                    'u-ok', 'ep-bad-role', 'Bad', 'windows', 'admin', 0,
+                    '2026-12-01T00:00:00.000000000Z', '2026-12-01T00:00:00.000000000Z',
+                    '2026-12-01T00:00:00.000000000Z'
+                 )",
+                [],
+            )
+            .is_err(),
+            "devices.role CHECK 必须拒绝非 host/controller 值"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO devices (
+                    user_id, endpoint_id, name, os, role, favorite,
+                    last_seen_at, created_at, updated_at
+                 ) VALUES (
+                    'u-ok', 'ep-bad-fav', 'Bad', 'windows', 'host', 2,
+                    '2026-12-01T00:00:00.000000000Z', '2026-12-01T00:00:00.000000000Z',
+                    '2026-12-01T00:00:00.000000000Z'
+                 )",
+                [],
+            )
+            .is_err(),
+            "devices.favorite CHECK 必须拒绝 0/1 以外的值"
+        );
+
+        // 校验持久化时间戳采用定宽 UTC RFC3339（纳秒 + Z）。
+        let session_token = "nnds_schema_v1_valid_session_token_0123456789abcdef";
+        let session_hash = hash_bearer_token(session_token);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let expires_str =
+            (now + chrono::TimeDelta::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, revoked_at)
+             VALUES ('s-ok', 'u-ok', ?1, ?2, ?3, NULL)",
+            params![session_hash, now_str, expires_str],
+        )?;
+        conn.execute(
+            "INSERT INTO devices (
+                user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast, wol_port,
+                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+             ) VALUES (
+                'u-ok', '11111111111111111111111111111111', '办公室台式机', 'windows',
+                'host', 1, 'AA:BB:CC:DD:EE:01', '192.168.10.255', 9,
+                'https://relay.selfhosted.example', '[\"192.168.10.8:21118\"]', ?1, ?1, ?1
+             )",
+            params![now_str],
+        )?;
     }
 
-    // 3) 启动真实 HTTP 服务并使用旧会话 Token 验证存量设备零丢失且默认具有 role = "host"。
+    // 2) 启动真实 HTTP 服务并验证已落盘数据可正常鉴权与读取。
     let server = start_test_server(&dir, RegistrationMode::Open, None, 90).await?;
     let base = server.http_base_url();
     let client = test_http_client()?;
+    let session_token = "nnds_schema_v1_valid_session_token_0123456789abcdef";
 
     let me: Value = client
         .get(format!("{base}/api/v1/auth/me"))
-        .bearer_auth(legacy_token)
+        .bearer_auth(session_token)
         .send()
         .await?
         .json()
         .await?;
-    assert_eq!(me["username"], "legacy_admin");
-    assert_eq!(me["device_count"], 2);
+    assert_eq!(me["username"], "ok_user");
+    assert_eq!(me["device_count"], 1);
     assert_eq!(me["controller_count"], 0);
 
     let list: Value = client
         .get(format!("{base}/api/v1/devices"))
-        .bearer_auth(legacy_token)
+        .bearer_auth(session_token)
         .send()
         .await?
         .json()
         .await?;
     let devices = list["devices"].as_array().ok_or("devices 应为数组")?;
-    assert_eq!(devices.len(), 2);
+    assert_eq!(devices.len(), 1);
     assert_eq!(devices[0]["name"], "办公室台式机");
-    assert_eq!(devices[0]["os"], "windows");
     assert_eq!(devices[0]["role"], "host");
-    assert_eq!(devices[0]["wol_mac"], "AA:BB:CC:DD:EE:01");
     assert_eq!(devices[0]["wol_port"], 9);
-    assert_eq!(devices[0]["direct_addrs"][0], "192.168.10.8:21118");
-    assert_eq!(devices[1]["name"], "MacBook Pro");
-    assert_eq!(devices[1]["os"], "macos");
-    assert_eq!(devices[1]["role"], "host");
-    assert_eq!(
-        list["controller_endpoint_ids"].as_array().map(Vec::len),
-        Some(0)
-    );
 
     server.shutdown().await?;
 
-    // 独立构造 v2 生产形态数据库，确认 v2 -> v3 保留原设备数据且重复迁移幂等。
-    let v2_dir = TempDir::new()?;
-    let v2_db = v2_dir.path().join("v2.db");
-    {
-        let conn = Connection::open(&v2_db)?;
-        conn.execute_batch(
-            "CREATE TABLE schema_migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL
-            );
-            CREATE TABLE users (
-                id TEXT PRIMARY KEY,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                disabled INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE sessions (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                token_hash TEXT NOT NULL UNIQUE,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                revoked_at TEXT
-            );
-            CREATE TABLE devices (
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                endpoint_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                os TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'host',
-                favorite INTEGER NOT NULL DEFAULT 0,
-                wol_mac TEXT,
-                wol_broadcast TEXT,
-                relay_url TEXT,
-                direct_addrs_json TEXT NOT NULL DEFAULT '[]',
-                last_seen_at TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, endpoint_id)
-            );
-            INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-11-01T00:00:00Z');
-            INSERT INTO users (id, username, password_hash, created_at)
-                VALUES ('u-v2', 'legacy_v2', 'hash-v2', '2026-11-01T00:00:00Z');
-            INSERT INTO devices (
-                user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
-                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
-            ) VALUES (
-                'u-v2', '33333333333333333333333333333333', 'v2 workstation', 'windows',
-                'host', 1, 'AA:BB:CC:DD:EE:03', '192.168.30.255',
-                'https://relay-v2.example', '[\"192.168.30.8:21118\"]',
-                '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'
-            );
-            INSERT INTO devices (
-                user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
-                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
-            ) VALUES (
-                'u-v2', '44444444444444444444444444444444', 'orphan wol', 'windows',
-                'host', 0, NULL, '192.168.30.255',
-                NULL, '[]',
-                '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'
-            );",
-        )?;
-    }
-    let v2_store_first = SqliteStore::open(&v2_db)?;
-    drop(v2_store_first);
-    let v2_store_second = SqliteStore::open(&v2_db)?;
-    drop(v2_store_second);
-    {
-        let conn = Connection::open(&v2_db)?;
-        // 主动反转无排序查询结果，确保测试本身不能依赖 SQLite 碰巧返回的行序。
-        conn.execute_batch("PRAGMA reverse_unordered_selects = 1;")?;
-        let max_ver: i64 =
-            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-                row.get(0)
-            })?;
-        assert_eq!(max_ver, 3);
-        let (name, favorite, wol_mac): (String, i64, Option<String>) = conn.query_row(
-            "SELECT name, favorite, wol_mac FROM devices
-             WHERE user_id = 'u-v2' AND endpoint_id = '33333333333333333333333333333333'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        assert_eq!(name, "v2 workstation");
-        assert_eq!(favorite, 1);
-        assert_eq!(wol_mac.as_deref(), Some("AA:BB:CC:DD:EE:03"));
-        let (wol_port, wol_broadcast): (Option<i64>, Option<String>) = conn.query_row(
-            "SELECT wol_port, wol_broadcast FROM devices
-             WHERE user_id = 'u-v2' AND endpoint_id = '33333333333333333333333333333333'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        assert_eq!(
-            wol_port,
-            Some(9),
-            "有 MAC 但缺端口的存量设备迁移后必须回填默认端口 9"
-        );
-        assert_eq!(wol_broadcast.as_deref(), Some("192.168.30.255"));
-        let (orphan_mac, orphan_broadcast, orphan_port): (
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-        ) = conn.query_row(
-            "SELECT wol_mac, wol_broadcast, wol_port FROM devices
-             WHERE user_id = 'u-v2' AND endpoint_id = '44444444444444444444444444444444'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        assert_eq!(orphan_mac, None);
-        assert_eq!(
-            orphan_broadcast, None,
-            "无 MAC 的孤立广播地址必须在迁移时清理"
-        );
-        assert_eq!(orphan_port, None, "无 MAC 的孤立 WoL 端口必须在迁移时清理");
-        let has_unbound_hosts: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unbound_hosts')",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(has_unbound_hosts, 1);
-    }
-
-    // 5) 已在 v3 的旧库再次打开时，也要幂等回填缺失的 WoL 端口，不依赖版本号递增。
-    {
-        let conn = Connection::open(&v2_db)?;
-        conn.execute(
-            "UPDATE devices SET wol_port = NULL
-             WHERE user_id = 'u-v2' AND endpoint_id = '33333333333333333333333333333333'",
-            [],
-        )?;
-    }
-    let v2_store_third = SqliteStore::open(&v2_db)?;
-    drop(v2_store_third);
-    {
-        let conn = Connection::open(&v2_db)?;
-        let repaired_port: Option<i64> = conn.query_row(
-            "SELECT wol_port FROM devices
-             WHERE user_id = 'u-v2' AND endpoint_id = '33333333333333333333333333333333'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(repaired_port, Some(9));
-    }
-
-    // 4) 未来版本保护：若数据库版本高于当前服务端最高版本（如 v99），必须拒绝打开防静默损坏。
+    // 3) 未来版本保护：若 PRAGMA user_version 高于当前服务端最高版本（如 99），必须拒绝打开防静默损坏。
     let future_dir = TempDir::new()?;
     let future_db = future_dir.path().join("future.db");
     {
         let conn = Connection::open(&future_db)?;
-        conn.execute_batch(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-             INSERT INTO schema_migrations (version, applied_at) VALUES (99, '2026-12-05T00:00:00Z');",
-        )?;
+        conn.execute_batch("PRAGMA user_version = 99;")?;
     }
     let future_err = match SqliteStore::open(&future_db) {
         Ok(_) => panic!("高于当前支持的未来 schema 版本必须返回错误"),

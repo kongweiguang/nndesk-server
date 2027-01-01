@@ -26,8 +26,8 @@
 
 - **Container-First Self-Hosting**: Multi-architecture images (`linux/amd64`, `linux/arm64`) at `ghcr.io/kongweiguang/nndesk-server`, fixed non-root UID/GID `10001:10001`, built-in `--healthcheck`, persistent `/data` volume, and a single-domain automatic HTTPS Compose + Caddy overlay.
 - **Account Auth &amp; Hardened Security**: `Argon2id v19` password hashing, random 32-byte `nnds_` Bearer tokens (stored only as `BLAKE3` digests with automatic expired/revoked session purge), namespaced rate limiters with IPv6 `/64` grouping for login &amp; registration (checking duplicate username `409` before deducting quota), `open / closed / invite` registration modes, trusted reverse-proxy CIDR matching (`--trusted-proxy`), and controlled CORS (`--cors-allow-origin`).
-- **Multi-Device Directory &amp; Cross-Client Trust**: Bundled SQLite (WAL + foreign keys + automatic schema v3 migrations) persists desktop hosts (`role = "host"`) and browser/mobile controllers (`role = "controller"`). Tracks online status via `heartbeat_ttl`, enforces strict cross-account isolation, provides server-authoritative naming, persistent unlink tombstones (preventing stale heartbeat resurrection), WoL port persistence, cascade cleanup of linked desktop controllers on host delete, and distributes `controller_endpoint_ids` for passwordless same-account trust across `nnDesk`, `nnDesk Web`, and `nnDesk Mobile`.
-- **Same-Origin Web Hosting &amp; `/relay` Gateway**: Mounts the static [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) WASM bundle under `/web/` via `--web-dir` with strict security headers, `ETag / 304`, and `no-cache` asset hygiene, while reverse-proxying HTTP &amp; WebSocket `/relay` on the same port with forged proxy-header stripping — enabling single-domain HTTPS deployment with zero CORS friction.
+- **Multi-Device Directory &amp; Cross-Client Trust**: Bundled SQLite (WAL read/write concurrency with 1 writer + read-only pool, foreign keys, canonical schema v1 via `PRAGMA user_version`) persists desktop hosts (`role = "host"`) and browser/mobile controllers (`role = "controller"`). Tracks online status via `heartbeat_ttl`, enforces strict cross-account isolation, provides server-authoritative naming, persistent unlink tombstones (preventing stale heartbeat resurrection), WoL port persistence, cascade cleanup of linked desktop controllers on host delete, and distributes `controller_endpoint_ids` for passwordless same-account trust across `nnDesk`, `nnDesk Web`, and `nnDesk Mobile`.
+- **Same-Origin Web Hosting &amp; `/relay` Gateway**: Mounts the static [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) WASM bundle under `/web/` via `--web-dir` with strict security headers, `ETag / 304`, and `no-cache` asset hygiene, while reverse-proxying HTTP &amp; WebSocket `/relay` on the same port with `TCP_NODELAY` and forged proxy-header stripping — enabling single-domain HTTPS deployment with zero CORS friction.
 - **Embedded Iroh 1.5 Relay, Dual-Port STUN &amp; Hot-Rotating QAD TLS**: Serves HTTP/WebSocket `/relay` (default TCP `:3340`), QUIC/UDP Address Discovery (`UDP :7842`), and built-in dual-port STUN (`UDP :3478` / `:3479`, returning RFC 5780 `420` in basic mode and supporting an optional 4-socket full RFC 5780 mode via `--stun-alt-ip`) for P2P hole-punching and encrypted relay fallback. Automatically generates, atomically persists (`0600`), and hot-rotates QAD TLS certificates with PEM pinning.
 - **End-to-End Zero-Trust Boundary**: All remote desktop video, audio, input, terminal, and file traffic flows directly between clients over Iroh QUIC (TLS 1.3) end-to-end encryption — the server and relay layer **can never decrypt** session payloads.
 
@@ -70,7 +70,7 @@ grep '^INVITE_CODE=' .env
   ```
 
   Then open TCP `21116` and UDP `7842`, `3478`, `3479` on the host firewall/security group, and enter `http://192.168.1.10:21116` in the client.
-- `NNDESK_VERSION=latest` is convenient for a trial; pin a concrete release such as `NNDESK_VERSION=v0.1.10` for production (see [Upgrades and Rollback](#data-backup-recovery-and-upgrades)).
+- `NNDESK_VERSION=latest` is convenient for a trial; pin a concrete release such as `NNDESK_VERSION=v0.1.11` for production (see [Upgrades and Rollback](#data-backup-recovery-and-upgrades)).
 - Keep `.env` private (mode `0600`). It is already ignored by Git; never commit it.
 
 #### Single-Domain Automatic HTTPS (Caddy)
@@ -108,14 +108,14 @@ What the overlay does:
   - `X.Y`: only moved by the highest stable patch release on that `major.minor` line.
   - `latest`: only moved by the highest stable release across all stable `v*` tags.
   - Prereleases never update `X.Y` or `latest`, and re-running an older tag never rolls either tag back.
-- **Production pinning**: set `NNDESK_VERSION=v0.1.10` (replace with the desired release) and pull `ghcr.io/kongweiguang/nndesk-server:v0.1.10`.
+- **Production pinning**: set `NNDESK_VERSION=v0.1.11` (replace with the desired release) and pull `ghcr.io/kongweiguang/nndesk-server:v0.1.11`.
 
 ### Option 2: Download Prebuilt Binary
 
 Download prebuilt release archives for **Linux (`x86_64`)**, **Linux (`aarch64`)**, **macOS (`aarch64`)**, and **Windows (`x86_64`)** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk-server/releases). Every archive includes `nndesk-server`, `README.md`, `docs/api.md`, and `LICENSE`; verify downloads with `SHA256SUMS.txt`. Docker users can also pull the multi-arch image directly:
 
 ```bash
-docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.10
+docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.11
 ```
 
 ### Option 3: Build and Run from Source

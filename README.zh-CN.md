@@ -26,8 +26,8 @@
 
 - **容器化开箱部署**：`ghcr.io/kongweiguang/nndesk-server` 提供 `linux/amd64` 与 `linux/arm64` 多架构镜像，固定非 root 用户/组 `10001:10001`，内置 `--healthcheck`、持久化 `/data` 卷，并提供单域名自动 HTTPS 的 Compose + Caddy 覆盖方案。
 - **账号与安全加固**：`Argon2id v19` 密码哈希、随机 32 字节 `nnds_` Bearer Token（仅落盘 `BLAKE3` 摘要并自动定期回收过期/吊销会话）、命名空间隔离与 IPv6 `/64` 归并的登录/注册防爆破限流（注册重名 `409` 前置校验免扣配额）、`open / closed / invite` 注册模式、可信反向代理 CIDR 白名单（`--trusted-proxy`）与受控 CORS（`--cors-allow-origin`）。
-- **多端设备簿与跨端免密信任**：内置 SQLite（bundled WAL + 外键 + schema v3 自动迁移），同时支持桌面受控主机（`role = "host"`）与移动端/浏览器主控设备（`role = "controller"`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，实现服务端权威命名、持久解绑墓碑（防旧客户端心跳复活）、WoL 端口持久化与主机删除级联清理关联桌面主控，并下发 `controller_endpoint_ids` 实现 `nnDesk`、`nnDesk Web` 与 `nnDesk Mobile` 同账号免密信任。
-- **同源 Web 托管与 `/relay` 代理网关**：通过 `--web-dir` 在 `/web/` 直接托管 [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) 静态 WASM 包（附严格安全头、`ETag / 304` 与防错配缓存控制），同时在主端口同源反代 `/relay` HTTP 与 WebSocket 流量并清洗伪造反代头，单域名单端口即可 HTTPS 开箱运行。
+- **多端设备簿与跨端免密信任**：内置 SQLite（bundled WAL 读写并发：1 写连接 + 只读连接池、外键、`PRAGMA user_version` 规范化 Schema v1），同时支持桌面受控主机（`role = "host"`）与移动端/浏览器主控设备（`role = "controller"`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，实现服务端权威命名、持久解绑墓碑（防旧客户端心跳复活）、WoL 端口持久化与主机删除级联清理关联桌面主控，并下发 `controller_endpoint_ids` 实现 `nnDesk`、`nnDesk Web` 与 `nnDesk Mobile` 同账号免密信任。
+- **同源 Web 托管与 `/relay` 代理网关**：通过 `--web-dir` 在 `/web/` 直接托管 [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) 静态 WASM 包（附严格安全头、`ETag / 304` 与防错配缓存控制），同时在主端口同源反代 `/relay` HTTP 与 WebSocket 流量（启用 `TCP_NODELAY` 并清洗伪造反代头），单域名单端口即可 HTTPS 开箱运行。
 - **内置 Iroh 1.5 中继、双端口 STUN 与 QAD 证书热轮换**：同时提供 HTTP/WebSocket `/relay`（默认 TCP `:3340`）、QUIC/UDP 地址发现（`UDP :7842`）与内置双端口 STUN（`UDP :3478` / `:3479`，基础模式规范返回 RFC 5780 `420`，支持通过 `--stun-alt-ip` 启用可选 4-socket 完整 RFC 5780 模式），协助跨 NAT 客户端完成 P2P 打洞与加密中继兜底；支持自动签发、`0600` 原子落盘并在线热轮换 QAD 证书，客户端按 PEM 证书固定校验。
 - **端到端零信任边界**：远程桌面的画面、音频、键鼠、终端与文件全程由客户端通过 Iroh QUIC（TLS 1.3）端到端加密，服务端与中继层**无法解密**任何内容。
 
@@ -70,7 +70,7 @@ grep '^INVITE_CODE=' .env
   ```
 
   同时放行宿主机防火墙/安全组的 TCP `21116` 与 UDP `7842`、`3478`、`3479`，客户端填写 `http://192.168.1.10:21116` 即可。
-- `NNDESK_VERSION=latest` 便于试用；生产环境请锁定具体版本（如 `NNDESK_VERSION=v0.1.10`，见 [升级与回滚](#数据目录备份恢复与升级回滚)）。
+- `NNDESK_VERSION=latest` 便于试用；生产环境请锁定具体版本（如 `NNDESK_VERSION=v0.1.11`，见 [升级与回滚](#数据目录备份恢复与升级回滚)）。
 - 请妥善保管 `.env`（权限 `0600`）。该文件已在 `.gitignore` 中忽略，切勿提交到仓库。
 
 #### 单域名自动 HTTPS（Caddy）
@@ -108,14 +108,14 @@ docker compose -f compose.yaml -f compose.caddy.yaml up -d --wait
   - `X.Y`：仅由该 `major.minor` 分支上最高的稳定补丁版本推进。
   - `latest`：仅由全仓库所有稳定 `v*` 标签中最高版本推进。
   - 预发布版本不会推进 `X.Y` 或 `latest`；重跑历史旧标签也不会让二者回退。
-- **生产锁定版本**：将 `.env` 中 `NNDESK_VERSION` 固定为如 `v0.1.10`，并拉取 `ghcr.io/kongweiguang/nndesk-server:v0.1.10`。
+- **生产锁定版本**：将 `.env` 中 `NNDESK_VERSION` 固定为如 `v0.1.11`，并拉取 `ghcr.io/kongweiguang/nndesk-server:v0.1.11`。
 
 ### 方式二：下载预编译二进制
 
 前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk-server/releases) 下载 **Linux (`x86_64`)**、**Linux (`aarch64`)**、**macOS (`aarch64`)** 或 **Windows (`x86_64`)** 预编译压缩包。每个归档均包含 `nndesk-server`、`README.md`、`docs/api.md` 与 `LICENSE`，请使用 `SHA256SUMS.txt` 校验完整性。Docker 用户也可以直接拉取多架构镜像：
 
 ```bash
-docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.10
+docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.11
 ```
 
 ### 方式三：从源码编译并运行

@@ -14,7 +14,7 @@ use crate::{
         resolve_device_role,
     },
     error::ServerError,
-    storage::{SqliteStore, map_sqlite_err, parse_rfc3339},
+    storage::{SqliteStore, format_utc_rfc3339, map_sqlite_err, parse_rfc3339},
 };
 
 /// 设备在账号内解绑后返回给心跳与注册调用方的稳定提示。
@@ -82,7 +82,7 @@ impl SqliteStore {
         let checked_role = resolve_device_role(input.os, Some(input.role))?;
         let addrs_json = serde_json::to_string(&input.direct_addrs)
             .map_err(|err| ServerError::Internal(format!("序列化直连地址列表失败：{err}")))?;
-        let now_str = input.now.to_rfc3339();
+        let now_str = format_utc_rfc3339(input.now);
         let os_str = input.os.as_str().to_owned();
         let role_str = checked_role.as_str().to_owned();
         let fav_int = input.favorite.map(i64::from);
@@ -181,7 +181,7 @@ impl SqliteStore {
         &self,
         input: HeartbeatDeviceInput,
     ) -> Result<DeviceRecord, ServerError> {
-        let now_str = input.now.to_rfc3339();
+        let now_str = format_utc_rfc3339(input.now);
         let addrs_json = input
             .direct_addrs
             .as_ref()
@@ -240,7 +240,7 @@ impl SqliteStore {
         &self,
         user_id: String,
     ) -> Result<Vec<DeviceRecord>, ServerError> {
-        self.with_conn(move |conn| {
+        self.with_read_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
@@ -271,7 +271,7 @@ impl SqliteStore {
         patch: PatchDeviceInput,
         now: DateTime<Utc>,
     ) -> Result<DeviceRecord, ServerError> {
-        let now_str = now.to_rfc3339();
+        let now_str = format_utc_rfc3339(now);
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -352,7 +352,7 @@ impl SqliteStore {
         user_id: String,
         endpoint_id: String,
     ) -> Result<(), ServerError> {
-        let unbound_at = Utc::now().to_rfc3339();
+        let unbound_at = format_utc_rfc3339(Utc::now());
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
