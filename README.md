@@ -70,7 +70,7 @@ grep '^INVITE_CODE=' .env
   ```
 
   Then open TCP `21116` and UDP `7842`, `3478`, `3479` on the host firewall/security group, and enter `http://192.168.1.10:21116` in the client.
-- `NNDESK_VERSION=latest` is convenient for a trial; pin a concrete release such as `NNDESK_VERSION=v0.1.11` for production (see [Upgrades and Rollback](#data-backup-recovery-and-upgrades)).
+- `NNDESK_VERSION=latest` is convenient for a trial; pin a concrete release such as `NNDESK_VERSION=v0.1.12` for production (see [Upgrades and Rollback](#data-backup-recovery-and-upgrades)).
 - Keep `.env` private (mode `0600`). It is already ignored by Git; never commit it.
 
 #### Single-Domain Automatic HTTPS (Caddy)
@@ -108,14 +108,14 @@ What the overlay does:
   - `X.Y`: only moved by the highest stable patch release on that `major.minor` line.
   - `latest`: only moved by the highest stable release across all stable `v*` tags.
   - Prereleases never update `X.Y` or `latest`, and re-running an older tag never rolls either tag back.
-- **Production pinning**: set `NNDESK_VERSION=v0.1.11` (replace with the desired release) and pull `ghcr.io/kongweiguang/nndesk-server:v0.1.11`.
+- **Production pinning**: set `NNDESK_VERSION=v0.1.12` (replace with the desired release) and pull `ghcr.io/kongweiguang/nndesk-server:v0.1.12`.
 
 ### Option 2: Download Prebuilt Binary
 
 Download prebuilt release archives for **Linux (`x86_64`)**, **Linux (`aarch64`)**, **macOS (`aarch64`)**, and **Windows (`x86_64`)** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk-server/releases). Every archive includes `nndesk-server`, `README.md`, `docs/api.md`, and `LICENSE`; verify downloads with `SHA256SUMS.txt`. Docker users can also pull the multi-arch image directly:
 
 ```bash
-docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.11
+docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.12
 ```
 
 ### Option 3: Build and Run from Source

@@ -102,7 +102,7 @@
 ```json
 {
   "status": "ok",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "relay_url": "https://relay.example.com",
   "embedded_relay_enabled": true,
   "relay_quic_port": 7842,
