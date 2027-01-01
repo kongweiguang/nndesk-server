@@ -49,11 +49,15 @@ struct ReadPool {
 
 impl ReadPool {
     /// 打开 `size` 条独立的 `SQLITE_OPEN_READ_ONLY` 连接，并开启 `query_only` 防止误写。
+    ///
+    /// 约束说明：仅在路径以 `file:` 开头时启用 `SQLITE_OPEN_URI`，避免含 `#`/`?` 的普通
+    /// 文件路径被 SQLite 按 URI 分隔符截断解析。
     fn open(db_path: &Path, size: usize) -> Result<Self, ServerError> {
         let mut conns = Vec::with_capacity(size);
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if db_path.to_string_lossy().starts_with("file:") {
+            flags |= OpenFlags::SQLITE_OPEN_URI;
+        }
         for _ in 0..size {
             let conn = Connection::open_with_flags(db_path, flags).map_err(|err| {
                 ServerError::Storage(format!(
@@ -657,6 +661,19 @@ mod tests {
                 "read-only pool connection must reject writes"
             );
         }
+
+        // 验证含 `#` 的普通文件路径不会被 SQLite 当作 URI 分隔符解析。
+        let hash_store = SqliteStore::open(&dir.path().join("wal#hash.db"))?;
+        assert!(hash_store.readers.is_some());
+        let hash_user = hash_store
+            .create_user("hash_user".to_owned(), "hash".to_owned(), now)
+            .await?;
+        assert!(
+            hash_store
+                .find_user_by_username("hash_user".to_owned())
+                .await?
+                .is_some_and(|u| u.id == hash_user.id)
+        );
 
         // 验证 :memory: 模式安全回落至写连接，读写行为一致。
         let mem = SqliteStore::open(Path::new(":memory:"))?;
