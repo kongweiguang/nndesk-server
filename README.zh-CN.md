@@ -70,7 +70,7 @@ grep '^INVITE_CODE=' .env
   ```
 
   同时放行宿主机防火墙/安全组的 TCP `21116` 与 UDP `7842`、`3478`、`3479`，客户端填写 `http://192.168.1.10:21116` 即可。
-- `NNDESK_VERSION=latest` 便于试用；生产环境请锁定具体版本（如 `NNDESK_VERSION=v0.1.12`，见 [升级与回滚](#数据目录备份恢复与升级回滚)）。
+- `NNDESK_VERSION=latest` 便于试用；生产环境请锁定具体版本（如 `NNDESK_VERSION=v0.1.13`，见 [升级与回滚](#数据目录备份恢复与升级回滚)）。
 - 请妥善保管 `.env`（权限 `0600`）。该文件已在 `.gitignore` 中忽略，切勿提交到仓库。
 
 #### 单域名自动 HTTPS（Caddy）
@@ -108,14 +108,14 @@ docker compose -f compose.yaml -f compose.caddy.yaml up -d --wait
   - `X.Y`：仅由该 `major.minor` 分支上最高的稳定补丁版本推进。
   - `latest`：仅由全仓库所有稳定 `v*` 标签中最高版本推进。
   - 预发布版本不会推进 `X.Y` 或 `latest`；重跑历史旧标签也不会让二者回退。
-- **生产锁定版本**：将 `.env` 中 `NNDESK_VERSION` 固定为如 `v0.1.12`，并拉取 `ghcr.io/kongweiguang/nndesk-server:v0.1.12`。
+- **生产锁定版本**：将 `.env` 中 `NNDESK_VERSION` 固定为如 `v0.1.13`，并拉取 `ghcr.io/kongweiguang/nndesk-server:v0.1.13`。
 
 ### 方式二：下载预编译二进制
 
 前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk-server/releases) 下载 **Linux (`x86_64`)**、**Linux (`aarch64`)**、**macOS (`aarch64`)** 或 **Windows (`x86_64`)** 预编译压缩包。每个归档均包含 `nndesk-server`、`README.md`、`docs/api.md` 与 `LICENSE`，请使用 `SHA256SUMS.txt` 校验完整性。Docker 用户也可以直接拉取多架构镜像：
 
 ```bash
-docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.12
+docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.13
 ```
 
 ### 方式三：从源码编译并运行
