@@ -91,10 +91,68 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
 
     if current < CURRENT_SCHEMA_VERSION {
         tx.execute_batch(SCHEMA_V1_DDL).map_err(map_sqlite_err)?;
+        backfill_legacy_devices_columns(&tx)?;
         tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))
             .map_err(map_sqlite_err)?;
     }
 
     tx.commit().map_err(map_sqlite_err)?;
     Ok(())
+}
+
+/// 幂等补齐旧版 v1/v2 存量库缺失的 `devices` 列并归一化 WoL 字段约束。
+///
+/// 旧版服务端将版本号保存在 `schema_migrations` 而非 `PRAGMA user_version`，
+/// 从更早版本直升 `user_version = 1` 时 `CREATE TABLE IF NOT EXISTS` 不会为既有表补列。
+fn backfill_legacy_devices_columns(tx: &rusqlite::Transaction<'_>) -> Result<(), ServerError> {
+    if !table_has_column(tx, "devices", "role")? {
+        tx.execute_batch("ALTER TABLE devices ADD COLUMN role TEXT NOT NULL DEFAULT 'host';")
+            .map_err(map_sqlite_err)?;
+        tx.execute(
+            "UPDATE devices SET role = 'controller'
+             WHERE LOWER(os) IN ('android', 'ios') AND role != 'controller'",
+            [],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+    for (column, definition) in [
+        ("wol_port", "INTEGER"),
+        ("host_endpoint_id", "TEXT"),
+        ("client_kind", "TEXT"),
+    ] {
+        if !table_has_column(tx, "devices", column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE devices ADD COLUMN {column} {definition};"
+            ))
+            .map_err(map_sqlite_err)?;
+        }
+    }
+    tx.execute_batch(
+        "UPDATE devices
+         SET wol_port = 9
+         WHERE wol_mac IS NOT NULL AND wol_port IS NULL;
+         UPDATE devices
+         SET wol_broadcast = NULL, wol_port = NULL
+         WHERE wol_mac IS NULL AND (wol_broadcast IS NOT NULL OR wol_port IS NOT NULL);",
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
+/// 在迁移事务内通过 `pragma_table_info` 安全检测目标表是否已包含指定列，确保 `ALTER TABLE` 幂等重入。
+fn table_has_column(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<bool, ServerError> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_table_info(?1) WHERE LOWER(name) = LOWER(?2)
+             )",
+            rusqlite::params![table, column],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(exists != 0)
 }

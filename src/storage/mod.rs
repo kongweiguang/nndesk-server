@@ -688,4 +688,109 @@ mod tests {
         );
         Ok(())
     }
+
+    /// 验证旧版 v1/v2（`user_version = 0` 且缺 `role`/`wol_port`/`host_endpoint_id`/`client_kind`）
+    /// 服务端数据库收敛至规范 Schema v1 时可自动补列、归一化 WoL 约束并正常读取设备列表。
+    #[tokio::test]
+    async fn migrates_legacy_pre_v1_server_database_missing_columns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let db_path = dir.path().join("legacy-server.db");
+        let now = "2026-12-01T00:00:00Z";
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                );
+                INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-12-01T00:00:00Z');
+                CREATE TABLE users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    disabled INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT
+                );
+                CREATE TABLE devices (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    endpoint_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    os TEXT NOT NULL,
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    wol_mac TEXT,
+                    wol_broadcast TEXT,
+                    relay_url TEXT,
+                    direct_addrs_json TEXT NOT NULL DEFAULT '[]',
+                    last_seen_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, endpoint_id)
+                );",
+            )?;
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, created_at, disabled)
+                 VALUES (?1, ?2, ?3, ?4, 0)",
+                rusqlite::params!["u_legacy", "legacy_user", "hash", now],
+            )?;
+            conn.execute(
+                "INSERT INTO devices (user_id, endpoint_id, name, os, favorite, wol_mac, wol_broadcast, last_seen_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?7, ?7)",
+                rusqlite::params![
+                    "u_legacy",
+                    "ep_win",
+                    "Legacy PC",
+                    "windows",
+                    "AA:BB:CC:DD:EE:FF",
+                    "192.168.1.255",
+                    now,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO devices (user_id, endpoint_id, name, os, favorite, wol_mac, wol_broadcast, last_seen_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, NULL, ?5, ?6, ?6, ?6)",
+                rusqlite::params![
+                    "u_legacy",
+                    "ep_android",
+                    "Legacy Phone",
+                    "android",
+                    "192.168.1.255",
+                    now,
+                ],
+            )?;
+        }
+
+        let store = SqliteStore::open(&db_path)?;
+        {
+            let conn = store.writer.lock().map_err(|_| "writer lock poisoned")?;
+            let user_version: i64 =
+                conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(user_version, 1);
+        }
+
+        let devices = store.list_devices_for_user("u_legacy".to_owned()).await?;
+        assert_eq!(devices.len(), 2);
+        let win = devices
+            .iter()
+            .find(|d| d.endpoint_id == "ep_win")
+            .ok_or("missing windows device")?;
+        assert_eq!(win.role, DeviceRole::Host);
+        assert_eq!(win.wol_port, Some(9));
+        let phone = devices
+            .iter()
+            .find(|d| d.endpoint_id == "ep_android")
+            .ok_or("missing android device")?;
+        assert_eq!(phone.role, DeviceRole::Controller);
+        assert_eq!(phone.wol_broadcast, None);
+        assert_eq!(phone.wol_port, None);
+        Ok(())
+    }
 }
